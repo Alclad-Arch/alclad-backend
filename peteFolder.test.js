@@ -48,11 +48,12 @@ test("did his saved files reach G", () => {
 function db(tables) {
   const calls = [];
   return { calls, from(table) {
-    const f = []; let lim = null;
-    const api = { select() { return api; }, order() { return api; }, limit(n) { lim = n; return api; },
+    const f = []; let lim = null, rng = null;
+    const api = { select() { return api; }, order() { return api; }, limit(n) { lim = n; return api; }, range(a, b) { rng = [a, b]; calls.push([table, "range", a, b]); return api; },
       eq(k, v) { f.push((r) => r[k] === v); calls.push([table, "eq", k, v]); return api; },
       in(k, vs) { f.push((r) => vs.includes(r[k])); calls.push([table, "in", k, vs]); return api; },
-      then(res) { const rows = (tables[table] || []).filter((r) => f.every((fn) => fn(r))); return res({ data: lim ? rows.slice(0, lim) : rows, error: null }); } };
+      // like PostgREST: never more than 1,000 rows a request, whatever limit() asked for
+      then(res) { const rows = (tables[table] || []).filter((r) => f.every((fn) => fn(r))); const page = rng ? rows.slice(rng[0], rng[1] + 1) : rows.slice(0, lim || rows.length); return res({ data: page.slice(0, 1000), error: null }); } };
     return api;
   } };
 }
@@ -77,4 +78,15 @@ test("the tools, on THIS job only", async () => {
   assert.match(await runFolderTool(d, { job: { id: "pj_2", pm_project_id: null }, chatId: "c1" }, "look_in_job_folder", { folder: "all" }), /isn't linked to a hub project/);
   assert.match(await runFolderTool(d, { job: { id: "pj_3", pm_project_id: "hub_none" }, chatId: "c1" }, "look_in_job_folder", { folder: "all" }), /no G folder linked yet/);
   assert.deepEqual(FOLDER_TOOLS.map((t) => t.name), ["look_in_job_folder", "read_job_document", "check_files_on_g"]);
+});
+
+// Jed 2026-11-30, 6197: 1,374 files in the index, the API returns 1,000 a request — Pete said Cladding was empty
+test("a job with more than 1,000 indexed files: every one is read (pages), so Cladding isn't missed", async () => {
+  const filler = Array.from({ length: 1300 }, (_, i) => ({ id: "f" + String(i).padStart(5, "0"), folder_id: "fo1", rel_path: `2. Correspondence\\mail ${i}.pdf`, modified_at: "2026-10-01T00:00:00Z", text_status: "skipped" }));
+  const late = { id: "z99999", folder_id: "fo1", rel_path: "7. Drawings\\7. Cladding\\1. Fab Drawings\\Abhey - Storage King Croydon.dxf", modified_at: "2026-11-30T03:22:00Z", text_status: "skipped" };
+  const d = db({ project_folders: [{ id: "fo1", pm_project_id: "hub_6197", g_path: "G:\\Project Delivery\\Projects\\6197 Storage King Croydon" }], project_files: [...filler, late] });
+  const list = await runFolderTool(d, { job: { id: "pj", pm_project_id: "hub_6197" }, chatId: "c" }, "look_in_job_folder", { folder: "fab_drawings" });
+  assert.match(list, /^1 file/); assert.match(list, /Abhey - Storage King Croydon\.dxf/);
+  assert.deepEqual(d.calls.filter((c) => c[1] === "range").map((c) => c[2]), [0, 1000]);   // two pages, then stops
+  assert.match(await runFolderTool(d, { job: { id: "pj", pm_project_id: "hub_6197" }, chatId: "c" }, "read_job_document", { path: late.rel_path }), /no text in the index/);
 });

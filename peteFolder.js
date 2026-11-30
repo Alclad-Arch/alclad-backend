@@ -77,6 +77,22 @@ export function syncText(saved, syncs) {
   }).join("\n");
 }
 
+/* EVERY ROW OF THE JOB'S INDEX (Jed 2026-11-30, 6197: Pete said there was "nothing anywhere under 7. Drawings\7.
+   Cladding" while the index held 188 DXFs there). The database API hands back at most 1,000 rows a request whatever
+   .limit() asks for, and 6197 has 1,374 files — so Pete saw an arbitrary 1,000 of them. Read in pages until a short
+   one comes back (capped, so a runaway folder can't stall a turn). */
+export const PAGE = 1000, MAX_FILES = 20000;
+export async function allFiles(db, cols, folderIds) {
+  const out = [];
+  for (let from = 0; from < MAX_FILES; from += PAGE) {
+    const { data, error } = await db.from("project_files").select(cols).in("folder_id", folderIds).order("id").range(from, from + PAGE - 1);
+    if (error) throw new Error("reading the folder index: " + error.message);
+    out.push(...(data || []));
+    if (!data || data.length < PAGE) break;
+  }
+  return out;
+}
+
 /* The tools, run as the worker (service role) but only ever on THIS chat's job: its hub project's linked folders, its
    own saved files. Returns the text for the tool_result. */
 export async function runFolderTool(db, { job, chatId }, name, input = {}) {
@@ -89,8 +105,7 @@ export async function runFolderTool(db, { job, chatId }, name, input = {}) {
   };
   if (name === "look_in_job_folder") {
     const f = await folders(); if (f.none) return f.none;
-    const { data, error } = await db.from("project_files").select("folder_id, rel_path, name, size_bytes, modified_at, superseded").in("folder_id", f.list.map((x) => x.id)).limit(5000);
-    if (error) throw new Error("reading the folder index: " + error.message);
+    const data = await allFiles(db, "id, folder_id, rel_path, name, size_bytes, modified_at, superseded", f.list.map((x) => x.id));
     const gp = new Map(f.list.map((x) => [x.id, x.g_path]));
     const rows = (data || []).map((r) => ({ ...r, g_path: gp.get(r.folder_id) }));
     const synced = f.list.map((x) => x.last_sync_at).filter(Boolean).sort().pop();
@@ -99,8 +114,7 @@ export async function runFolderTool(db, { job, chatId }, name, input = {}) {
   if (name === "read_job_document") {
     const f = await folders(); if (f.none) return f.none;
     const want = lower(input.path);
-    const { data: files, error } = await db.from("project_files").select("id, folder_id, rel_path, text_status").in("folder_id", f.list.map((x) => x.id)).limit(5000);
-    if (error) throw new Error("reading the folder index: " + error.message);
+    const files = await allFiles(db, "id, folder_id, rel_path, text_status", f.list.map((x) => x.id));
     const gp = new Map(f.list.map((x) => [x.id, x.g_path]));
     const hit = (files || []).find((r) => lower(jobPath(gp.get(r.folder_id), r.rel_path)) === want) || (files || []).find((r) => lower(r.rel_path) === want);
     if (!hit) return `No file at "${input.path}" in the job's folder index - use look_in_job_folder for the exact path.`;
