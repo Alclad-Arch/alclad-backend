@@ -49,3 +49,35 @@ test("off without the service key, or with MAIL_SYNC=off", () => {
   assert.equal(startMailSync({ log, env: {} }), null)
   assert.equal(startMailSync({ log, env: { SUPABASE_URL: "u", SUPABASE_SERVICE_ROLE_KEY: "k", MAIL_SYNC: "off" } }), null)
 })
+
+// ── sales@ (Jed 2026-11-30): the same function, { box: "sales" }; opt-in with MAIL_BOXES ──
+import { boxesFrom } from "./mailSync.js"
+
+test("purchasing@ sends no box (works against the function as it was); sales@ sends box: sales", async () => {
+  const f = fake([[{ configured: true, inbox: { written: 1 } }], [{ configured: true, inbox: { written: 3 } }]])
+  await syncOnce({ url: "u", key: "k", fetchImpl: f.fetchImpl })
+  await syncOnce({ url: "u", key: "k", fetchImpl: f.fetchImpl, box: "sales" })
+  assert.deepEqual(f.seen[0].opts.body, { action: "sync", force: false })
+  assert.deepEqual(f.seen[1].opts.body, { action: "sync", force: false, box: "sales" })
+})
+
+test("MAIL_BOXES: unset = purchasing@ only; known names only, no repeats", () => {
+  assert.deepEqual(boxesFrom(undefined), ["purchasing"])
+  assert.deepEqual(boxesFrom(""), ["purchasing"])
+  assert.deepEqual(boxesFrom("purchasing, Sales"), ["purchasing", "sales"])
+  assert.deepEqual(boxesFrom("sales,jed,sales"), ["sales"])
+  assert.deepEqual(boxesFrom("jed"), ["purchasing"])
+})
+
+test("each mailbox in turn, one log line each; one failing never stops the next", async () => {
+  const lines = []
+  const log = { log: (l) => lines.push(l) }
+  const f = fake([[{ error: "sales_mail_state: relation does not exist" }, 500], [{ configured: true, inbox: { written: 4 } }]])
+  const s = startMailSync({ log, everyMs: 1e9, env: { SUPABASE_URL: "u", SUPABASE_SERVICE_ROLE_KEY: "k", MAIL_BOXES: "sales,purchasing" }, fetchImpl: f.fetchImpl })
+  clearInterval(s.timer)
+  await s.tick()
+  assert.deepEqual(s.boxes, ["sales", "purchasing"])
+  assert.match(lines.find((l) => l.startsWith("[mail sales]")), /failed: sales_mail_state/)
+  assert.match(lines.find((l) => l.startsWith("[mail purchasing]")), /1 call, 4 written/)
+  assert.match(lines.find((l) => /schedule on/.test(l)), /sales@ \+ purchasing@/)
+})

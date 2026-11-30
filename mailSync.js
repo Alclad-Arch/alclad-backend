@@ -7,19 +7,31 @@
 // catching up (a first copy or a reset pages through 12 months, a few pages per call).
 //
 // Env: SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY (live). MAIL_SYNC=off turns it off.
+//
+// SALES@ (Jed 2026-11-30): the same function copies sales@ with { box: "sales" } (alclad-budget1
+// 20261130_sales_mail.sql). OPT-IN: MAIL_BOXES=purchasing,sales — set it once that SQL and the function are on the
+// database this server points at. Unset = purchasing@ only, exactly as before. Each box syncs in turn, one log line each.
 
 export const EVERY_MS = 5 * 60 * 1000
 export const MAX_CALLS_PER_TICK = 10
 
 /* one tick: call sync; while the reply says a folder is still catching up, call again (forced past the once-a-minute
    guard), up to MAX_CALLS_PER_TICK. Returns what happened, for the log. */
-export async function syncOnce({ url, key, fetchImpl = fetch, max = MAX_CALLS_PER_TICK } = {}) {
+export const BOXES = ["purchasing", "sales"]
+// MAIL_BOXES → the mailboxes to sync, known names only, purchasing@ when unset or nothing valid
+export function boxesFrom(value) {
+  const list = String(value || "").split(",").map((b) => b.trim().toLowerCase()).filter((b) => BOXES.includes(b))
+  return list.length ? [...new Set(list)] : ["purchasing"]
+}
+
+export async function syncOnce({ url, key, fetchImpl = fetch, max = MAX_CALLS_PER_TICK, box = "purchasing" } = {}) {
   const calls = []
   for (let i = 0; i < max; i++) {
     const r = await fetchImpl(`${url}/functions/v1/purchasing-mail`, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, apikey: key, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "sync", force: i > 0 }),
+      // purchasing@ sends no box (the function's default), so this works against a function from before sales@
+      body: JSON.stringify(box === "purchasing" ? { action: "sync", force: i > 0 } : { action: "sync", force: i > 0, box }),
     })
     const j = await r.json().catch(() => ({}))
     calls.push({ status: r.status, ...j })
@@ -44,17 +56,23 @@ export function summarise(calls) {
 export function startMailSync({ log = console, everyMs = EVERY_MS, env = process.env, fetchImpl = fetch } = {}) {
   if (env.MAIL_SYNC === "off") { log.log("[mail] schedule off (MAIL_SYNC=off)"); return null }
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) { log.log("[mail] schedule off (no SUPABASE_URL / service key)"); return null }
+  const boxes = boxesFrom(env.MAIL_BOXES)
   let running = false
   const tick = async () => {
     if (running) return
     running = true
-    try { log.log("[mail] " + summarise(await syncOnce({ url: env.SUPABASE_URL, key: env.SUPABASE_SERVICE_ROLE_KEY, fetchImpl }))) }
-    catch (e) { log.log("[mail] sync failed: " + (e && e.message)) }
-    finally { running = false }
+    try {
+      // one mailbox failing never stops the next
+      for (const box of boxes) {
+        const tag = boxes.length > 1 || box !== "purchasing" ? `[mail ${box}] ` : "[mail] "
+        try { log.log(tag + summarise(await syncOnce({ url: env.SUPABASE_URL, key: env.SUPABASE_SERVICE_ROLE_KEY, fetchImpl, box }))) }
+        catch (e) { log.log(tag + "sync failed: " + (e && e.message)) }
+      }
+    } finally { running = false }
   }
   setTimeout(tick, 20000).unref()   // shortly after start, then every 5 minutes
   const timer = setInterval(tick, everyMs)
   timer.unref()
-  log.log(`[mail] schedule on — purchasing@ synced every ${Math.round(everyMs / 60000)} min`)
-  return { timer, tick }
+  log.log(`[mail] schedule on — ${boxes.map((b) => b + "@").join(" + ")} synced every ${Math.round(everyMs / 60000)} min`)
+  return { timer, tick, boxes }
 }
