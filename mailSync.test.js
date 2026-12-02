@@ -81,3 +81,11 @@ test("each mailbox in turn, one log line each; one failing never stops the next"
   assert.match(lines.find((l) => l.startsWith("[mail purchasing]")), /1 call, 4 written/)
   assert.match(lines.find((l) => /schedule on/.test(l)), /sales@ \+ purchasing@/)
 })
+
+// ── projects@ (Jed 2026-12-02): the same again, { box: "projects" } ──
+test("MAIL_BOXES takes projects too", async () => {
+  assert.deepEqual(boxesFrom("purchasing,sales,projects"), ["purchasing", "sales", "projects"])
+  const f = fake([[{ configured: true, inbox: { written: 2 } }]])
+  await syncOnce({ url: "u", key: "k", fetchImpl: f.fetchImpl, box: "projects" })
+  assert.deepEqual(f.seen[0].opts.body, { action: "sync", force: false, box: "projects" })
+})

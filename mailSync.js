@@ -17,7 +17,8 @@ export const MAX_CALLS_PER_TICK = 10
 
 /* one tick: call sync; while the reply says a folder is still catching up, call again (forced past the once-a-minute
    guard), up to MAX_CALLS_PER_TICK. Returns what happened, for the log. */
-export const BOXES = ["purchasing", "sales"]
+// projects@ (Jed 2026-12-02): alclad-budget1 20261202d_projects_mail.sql — opt in with MAIL_BOXES=purchasing,sales,projects
+export const BOXES = ["purchasing", "sales", "projects"]
 // MAIL_BOXES → the mailboxes to sync, known names only, purchasing@ when unset or nothing valid
 export function boxesFrom(value) {
   const list = String(value || "").split(",").map((b) => b.trim().toLowerCase()).filter((b) => BOXES.includes(b))
