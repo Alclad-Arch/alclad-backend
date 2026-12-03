@@ -55,9 +55,17 @@ export function buildSearchQuery(term, numberField) {
   /* Deduped: with no mapped number field the first two sets are identical, and running the
      same failing query twice is a wasted Salesforce round trip on every keystroke. */
   const uniq = [...new Set(sets)];
+  /* The mapped NUMBER field is searched too, not just selected (Jed 2026-12-04, Ocearn: typing an opportunity's
+     number, e.g. "6744", found nothing — the job's names start with the street address, so the number never appears
+     in Name). Only in the set that selects the field: a profile that cannot read it fails that query with a 400, and
+     the plainer sets after it must not reference the field in WHERE either, or the fallback would fail the same way.
+     Opportunity_Number__c is a text field ("2765", "0937"), so LIKE applies; it is a validated API name, never quoted. */
+  const where = (cols) => (num && cols.endsWith(", " + num)
+    ? `(Name LIKE '%${esc}%' OR ${num} LIKE '%${esc}%')`
+    : `Name LIKE '%${esc}%'`);
   return {
     term: t,
     soqls: uniq.map((cols) =>
-      `SELECT ${cols} FROM Opportunity WHERE Name LIKE '%${esc}%' ORDER BY Name LIMIT ${LIMIT}`),
+      `SELECT ${cols} FROM Opportunity WHERE ${where(cols)} ORDER BY Name LIMIT ${LIMIT}`),
   };
 }

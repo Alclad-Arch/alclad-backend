@@ -112,9 +112,32 @@ test("the sets get progressively plainer, ending at Id and Name", () => {
   assert.match(s[2], /^SELECT Id, Name FROM/);
 });
 
-test("every set searches for the same thing, however plain", () => {
-  // A fallback that quietly changed the search would be worse than no fallback.
-  for (const soql of buildSearchQuery("O'Brien", "Job_No__c").soqls) {
+test("every set searches the name for the same term, however plain", () => {
+  // A fallback that quietly changed the search would be worse than no fallback. The first set ALSO searches the
+  // mapped number (2026-12-04); the plainer sets can't, because they no longer read that field.
+  const [first, ...rest] = buildSearchQuery("O'Brien", "Job_No__c").soqls;
+  assert.match(first, /WHERE \(Name LIKE '%O\\'Brien%' OR Job_No__c LIKE '%O\\'Brien%'\) ORDER BY Name LIMIT 20$/);
+  for (const soql of rest) {
     assert.match(soql, /WHERE Name LIKE '%O\\'Brien%' ORDER BY Name LIMIT 20$/);
   }
+});
+
+// ── searching the number, not just the name (Jed 2026-12-04, Ocearn: "6744" found nothing) ──
+test("a mapped number field is searched as well as Name, in the first set only", () => {
+  const s = buildSearchQuery("6744", "Opportunity_Number__c").soqls;
+  assert.match(s[0], /WHERE \(Name LIKE '%6744%' OR Opportunity_Number__c LIKE '%6744%'\) ORDER BY Name/);
+  // the fallbacks drop the field from WHERE too, or a profile that can't read it fails them the same way
+  assert.match(s[1], /WHERE Name LIKE '%6744%' ORDER BY/);
+  assert.doesNotMatch(s[1], /Opportunity_Number__c/);
+  assert.doesNotMatch(s[2], /Opportunity_Number__c/);
+});
+
+test("the number search is escaped like the name search, and nothing escapes the literal", () => {
+  const soql = buildSearchQuery("x' OR Name != '", "Opportunity_Number__c").soqls[0];
+  assert.match(soql, /Opportunity_Number__c LIKE '%x\\' OR Name != \\'%'\)/);
+  assert.equal(soql.split("WHERE").length, 2);
+});
+
+test("with no mapped field the WHERE is unchanged", () => {
+  assert.match(buildSearchQuery("tetris", "").soqls[0], /WHERE Name LIKE '%tetris%' ORDER BY Name/);
 });
