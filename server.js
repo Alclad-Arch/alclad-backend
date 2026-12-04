@@ -30,7 +30,7 @@ import { createClient } from "@supabase/supabase-js";
 import { loadKey, isSealed, seal as sealWith, unseal as unsealWith, sealedReadError } from "./tokenCrypto.js";
 import { buildSummaryQuery, shapeSummary } from "./oppSummary.js";
 import { buildSearchQuery } from "./oppSearch.js";
-import { buildReviewQueries, buildPriorQueries, shapeRecord, budgetOpportunities, buildFileQueries, shapeFiles, filePath, FILE_MAX_BYTES } from "./oppReview.js";
+import { buildReviewQueries, buildPriorQueries, shapeRecord, budgetOpportunities, buildFileQueries, shapeFiles, filePath, FILE_MAX_BYTES, priorAccounts } from "./oppReview.js";
 import { checkChanges, compositeRequest, readComposite } from "./salWrites.js";
 import { startPanelWorker } from "./panelWorker.js";
 import { startPeteWorker } from "./peteWorker.js";
@@ -1144,7 +1144,9 @@ async function answerReview(req, res, subject, label, found, links) {
       filesError = [cd.error && "files: " + cd.error, at.error && "attachments: " + at.error].filter(Boolean).join("; ") || null;
     }
     if (wantFile) return await serveFile(req, res, label, files, filesError, svc);
-    const accounts = [...new Set(opp.records.map((o) => o.AccountId).filter(Boolean))];
+    // an Account that is Alclad itself has no builder history to offer (oppReview.priorAccounts)
+    const pa = priorAccounts(opp.records);
+    const accounts = pa.accounts;
     const priorQ = buildPriorQueries(accounts, q.ids);
     const prior = priorQ ? await read(priorQ) : { records: [] };
     audit(req, "opp_review", `${label} — ${opp.records.length} opp(s)`, 200);
@@ -1154,7 +1156,7 @@ async function answerReview(req, res, subject, label, found, links) {
       opportunities: opp.records,
       tasks: tasks.records || [], tasksError: tasks.error || null,
       emails: emails.records || [], emailsError: emails.error || null,
-      prior: prior.records || [], priorError: prior.error || null,
+      prior: prior.records || [], priorError: prior.error || null, priorNote: pa.note,
       // each: { id, kind, name, ext, bytes, created, on: opportunity|email, parentId, emailSubject } — fetch one with
       // GET /api/salesforce/opportunity-review/file?budget=<id>&file=<id> (or takeoff=<id>)
       files: files.map(({ versionId, ...f }) => f), filesError,

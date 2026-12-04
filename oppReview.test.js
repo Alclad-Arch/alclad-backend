@@ -134,3 +134,19 @@ test("download: only a LISTED file, by its own path; an id the caller made up is
   assert.equal(filePath(files, "../../query?q=SELECT"), null);
   assert.equal(filePath([], ""), null);
 });
+
+// ── an Account that is Alclad itself (Jed 2026-12-04: 17 of Scott's runs, 5 of Reva's) ────────────────────────────
+import { priorAccounts, isOwnAccount } from "./oppReview.js";
+test("Alclad as the Account: its prior opportunities are left out, and the feed says why", () => {
+  assert.ok(isOwnAccount("Alclad Architectural") && isOwnAccount("ALCLAD AUS PTY LTD") && !isOwnAccount("Hacer Group") && !isOwnAccount(""));
+  const own = priorAccounts([{ AccountId: "001A", Account: "Alclad Architectural" }, { AccountId: "001A", Account: "Alclad Architectural" }]);
+  assert.deepEqual(own.accounts, []);
+  assert.equal(own.ownAccount, true);
+  assert.match(own.note, /is Alclad itself.*Find the builder in the emails or tasks/);
+  const mixed = priorAccounts([{ AccountId: "001A", Account: "Alclad Architectural" }, { AccountId: "001B", Account: "Hacer Group" }]);
+  assert.deepEqual(mixed.accounts, ["001B"], "the builder's account is still read");
+  assert.match(mixed.note, /one of these opportunities/);
+  const normal = priorAccounts([{ AccountId: "001B", Account: "Hacer Group" }, { AccountId: "001C", Account: "Kane" }, { Account: "No id" }]);
+  assert.deepEqual(normal.accounts, ["001B", "001C"]);
+  assert.equal(normal.note, null);
+});

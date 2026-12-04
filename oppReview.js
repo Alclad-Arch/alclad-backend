@@ -176,3 +176,21 @@ export function filePath(files, id) {
   if (f.kind === "file") return SF_ID.test(f.versionId || "") ? { file: f, path: `/services/data/v60.0/sobjects/ContentVersion/${f.versionId}/VersionData` } : null;
   return { file: f, path: `/services/data/v60.0/sobjects/Attachment/${f.id}/Body` };
 }
+
+/* ── WHEN THE ACCOUNT IS ALCLAD ITSELF (Jed 2026-12-04, from 17 of Scott's runs and 5 of Reva's) ─────────────────────
+   Some opportunities carry Alclad as their Account (the builder never recorded). "Prior opportunities on the same
+   account" is then every Alclad deal there is: not the builder's history, and the agents read it as if it were. Those
+   accounts are left out of the prior read, and the feed says why so the agent finds the builder in the emails/tasks. */
+export const isOwnAccount = (name) => /\balclad\b/i.test(String(name || ""));
+export function priorAccounts(opps) {
+  const keep = [], own = [];
+  for (const o of opps || []) {
+    const id = o && o.AccountId;
+    if (!id) continue;
+    const bucket = isOwnAccount(o.Account) ? own : keep;
+    if (!bucket.includes(id)) bucket.push(id);
+  }
+  const ownOnly = own.filter((id) => !keep.includes(id));
+  return { accounts: keep, ownAccount: ownOnly.length > 0,
+    note: ownOnly.length ? "The Account on " + (keep.length ? "one of these opportunities" : "these opportunities") + " is Alclad itself, so its prior opportunities aren't the builder's history and are left out. Find the builder in the emails or tasks." : null };
+}
