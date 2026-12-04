@@ -30,7 +30,7 @@ import { createClient } from "@supabase/supabase-js";
 import { loadKey, isSealed, seal as sealWith, unseal as unsealWith, sealedReadError } from "./tokenCrypto.js";
 import { buildSummaryQuery, shapeSummary } from "./oppSummary.js";
 import { buildSearchQuery } from "./oppSearch.js";
-import { buildReviewQueries, buildPriorQueries, shapeRecord, budgetOpportunities } from "./oppReview.js";
+import { buildReviewQueries, buildPriorQueries, shapeRecord, budgetOpportunities, buildFileQueries, shapeFiles, filePath, FILE_MAX_BYTES } from "./oppReview.js";
 import { checkChanges, compositeRequest, readComposite } from "./salWrites.js";
 import { startPanelWorker } from "./panelWorker.js";
 import { startPeteWorker } from "./peteWorker.js";
@@ -1000,7 +1000,9 @@ const REVIEW_ROLES = (process.env.SF_REVIEW_ROLES || "ai_agent_review,ai_agent_s
 const BUDGET_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const linkIds = (v) => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]).map((x) => String(x));
 
-app.get("/api/salesforce/opportunity-review", requireSession, rateLimit({ perMin: RATE_PER_MIN, perDay: RATE_PER_DAY, action: "opp_review" }), async (req, res) => {
+/* /file?budget=<id>&file=<id> (Jed 2026-12-04): the same lookup as the feed, then ONE file from its `files` list —
+   a builder's BOQ or scope PDF. Only a file on this budget's (or takeoff's) own deals is ever served. */
+app.get(["/api/salesforce/opportunity-review", "/api/salesforce/opportunity-review/file"], requireSession, rateLimit({ perMin: RATE_PER_MIN, perDay: RATE_PER_DAY, action: "opp_review" }), async (req, res) => {
   const { data: prof, error: pErr } = await supabaseAdmin.from("user_profiles").select("role").eq("id", req.userId).maybeSingle();
   if (pErr) return res.status(503).json({ error: "Could not check permissions" });
   const role = (prof && prof.role) || "";
@@ -1112,7 +1114,7 @@ async function answerReview(req, res, subject, label, found, links) {
     /* Try each field set in turn: a 400 is an unreadable field (drop to the plainer set), a 401 is a
        stale cached token (refresh once). Returns the records, or { error } for that one read so a
        missing EmailMessage permission costs the emails, not the review. */
-    const read = async (soqls) => {
+    const read = async (soqls, raw = false) => {
       for (const soql of soqls) {
         let r = await call(soql);
         if (r.status === 401) {
@@ -1120,7 +1122,7 @@ async function answerReview(req, res, subject, label, found, links) {
           if (!fresh) return { error: "service account unavailable" };
           svc = fresh; r = await call(soql);
         }
-        if (r.ok) { const d = await r.json(); return { records: (d.records || []).map(shapeRecord) }; }
+        if (r.ok) { const d = await r.json(); return { records: raw ? (d.records || []) : (d.records || []).map(shapeRecord) }; }
         if (r.status !== 400) return { error: `Salesforce answered ${r.status}` };
       }
       return { error: "no readable field set" };
@@ -1130,7 +1132,18 @@ async function answerReview(req, res, subject, label, found, links) {
       audit(req, "opp_review_failed", `${label} — ${opp.error}`, 502);
       return res.status(502).json({ error: "Salesforce could not answer: " + opp.error });
     }
-    const [tasks, emails] = await Promise.all([read(q.tasks), read(q.emails)]);
+    const wantFile = String(req.path || "").endsWith("/file");
+    const [tasks, emails] = await Promise.all([wantFile ? { records: [] } : read(q.tasks), read(q.emails)]);
+    // files on the opportunities and on their emails (Salesforce Files and old-style Attachments) — a missing
+    // permission costs the files, not the review
+    const fq = buildFileQueries([...q.ids, ...((emails.records || []).map((e) => e.Id))]);
+    let files = [], filesError = null;
+    if (fq) {
+      const [cd, at] = await Promise.all([read(fq.content, true), read(fq.attachments, true)]);
+      files = shapeFiles(cd.records || [], at.records || [], q.ids, emails.records || []);
+      filesError = [cd.error && "files: " + cd.error, at.error && "attachments: " + at.error].filter(Boolean).join("; ") || null;
+    }
+    if (wantFile) return await serveFile(req, res, label, files, filesError, svc);
     const accounts = [...new Set(opp.records.map((o) => o.AccountId).filter(Boolean))];
     const priorQ = buildPriorQueries(accounts, q.ids);
     const prior = priorQ ? await read(priorQ) : { records: [] };
@@ -1142,7 +1155,33 @@ async function answerReview(req, res, subject, label, found, links) {
       tasks: tasks.records || [], tasksError: tasks.error || null,
       emails: emails.records || [], emailsError: emails.error || null,
       prior: prior.records || [], priorError: prior.error || null,
+      // each: { id, kind, name, ext, bytes, created, on: opportunity|email, parentId, emailSubject } — fetch one with
+      // GET /api/salesforce/opportunity-review/file?budget=<id>&file=<id> (or takeoff=<id>)
+      files: files.map(({ versionId, ...f }) => f), filesError,
     });
+}
+
+/* Serve ONE file from the listed ones: an id not in the list is refused (never fetched), a file over
+   FILE_MAX_BYTES is refused before download, and the bytes go back as they are, with their name. */
+async function serveFile(req, res, label, files, filesError, svc) {
+  const want = String(req.query.file || "").trim();
+  const hit = filePath(files, want);
+  if (!hit) {
+    audit(req, "opp_review_file_denied", `${label} — ${want.slice(0, 40)}`, 404);
+    return res.status(404).json({ error: "That file isn't on this budget's Salesforce opportunities or their emails" + (filesError ? ` (${filesError})` : "") });
+  }
+  if (hit.file.bytes > FILE_MAX_BYTES) return res.status(413).json({ error: `${hit.file.name} is ${Math.round(hit.file.bytes / 1048576)} MB — over the ${FILE_MAX_BYTES / 1048576} MB limit` });
+  let s = svc, r = null;
+  const get = () => fetch(`${s.instance_url}${hit.path}`, { headers: { Authorization: `Bearer ${s.access_token}` }, signal: AbortSignal.timeout(60000) });
+  r = await get();
+  if (r.status === 401) { s = await serviceToken(true); if (!s) return res.status(503).json({ error: "Salesforce service account unavailable" }); r = await get(); }
+  if (!r.ok) { audit(req, "opp_review_file_failed", `${label} — ${hit.file.id} ${r.status}`, 502); return res.status(502).json({ error: `Salesforce answered ${r.status} for ${hit.file.name}` }); }
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length > FILE_MAX_BYTES) return res.status(413).json({ error: `${hit.file.name} is over the ${FILE_MAX_BYTES / 1048576} MB limit` });
+  audit(req, "opp_review_file", `${label} — ${hit.file.name} (${buf.length} bytes)`, 200);
+  res.setHeader("Content-Type", r.headers.get("content-type") || "application/octet-stream");
+  res.setHeader("Content-Disposition", `attachment; filename="${hit.file.name.replace(/[^\w .()-]/g, "_")}"`);
+  return res.send(buf);
 }
 
 /* SAL, the sales assistant (2026-10-29). Everything here runs as the CALLER, through their own

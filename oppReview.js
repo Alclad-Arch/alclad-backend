@@ -123,3 +123,56 @@ export function shapeRecord(rec) {
   }
   return out;
 }
+
+/* ── FILES ON THE DEALS (Jed 2026-12-04, from Reva's runs: the builder's BOQ is usually an attachment) ──────────────
+   Files linked to the opportunities themselves AND to the emails on them, as Salesforce Files (ContentDocumentLink)
+   or old-style Attachments. Listed in the feed; one at a time downloadable through
+   /api/salesforce/opportunity-review/file, which re-lists and only serves a file that is on this budget's deals. */
+export const FILE_LIMIT = 60;
+export const FILE_MAX_BYTES = 25 * 1024 * 1024;   // a BOQ spreadsheet or a scope PDF; not a 300 MB drawing set
+export function buildFileQueries(parentIds) {
+  const ids = [];
+  for (const raw of parentIds || []) {
+    const id = String(raw == null ? "" : raw).trim();
+    if (SF_ID.test(id) && !ids.includes(id)) ids.push(id);
+    if (ids.length >= 100) break;
+  }
+  if (!ids.length) return null;
+  const q = inList(ids);
+  return {
+    ids,
+    content: [`SELECT ContentDocumentId, LinkedEntityId, ContentDocument.Title, ContentDocument.FileExtension, ContentDocument.ContentSize, ContentDocument.LatestPublishedVersionId, ContentDocument.CreatedDate FROM ContentDocumentLink WHERE LinkedEntityId IN (${q}) LIMIT ${FILE_LIMIT}`],
+    attachments: [`SELECT Id, ParentId, Name, ContentType, BodyLength, CreatedDate FROM Attachment WHERE ParentId IN (${q}) ORDER BY CreatedDate DESC LIMIT ${FILE_LIMIT}`],
+  };
+}
+/* One list, newest first, each file saying what it hangs off: { id, kind: 'file'|'attachment', name, ext, bytes,
+   created, on: 'opportunity'|'email', parentId, emailSubject? }. Raw Salesforce rows in (NOT shapeRecord'd — that
+   flattens ContentDocument to a Name it doesn't have). A file linked twice (opp and email) is listed once. */
+export function shapeFiles(contentRows, attachmentRows, oppIds, emails) {
+  const opps = new Set(oppIds || []);
+  const subj = new Map((emails || []).map((e) => [e && e.Id, (e && e.Subject) || ""]));
+  const where = (pid) => (opps.has(pid) ? { on: "opportunity", parentId: pid } : { on: "email", parentId: pid, emailSubject: subj.get(pid) || "" });
+  const out = [];
+  for (const r of contentRows || []) {
+    const d = (r && r.ContentDocument) || {};
+    const id = String((r && r.ContentDocumentId) || "");
+    if (!SF_ID.test(id) || out.some((x) => x.id === id)) continue;
+    out.push({ id, kind: "file", name: String(d.Title || "") + (d.FileExtension ? "." + d.FileExtension : ""), ext: String(d.FileExtension || "").toLowerCase(),
+      bytes: Number(d.ContentSize) || 0, created: d.CreatedDate || null, versionId: String(d.LatestPublishedVersionId || ""), ...where(r.LinkedEntityId) });
+  }
+  for (const r of attachmentRows || []) {
+    const id = String((r && r.Id) || "");
+    if (!SF_ID.test(id) || out.some((x) => x.id === id)) continue;
+    const name = String(r.Name || "");
+    out.push({ id, kind: "attachment", name, ext: (name.match(/\.([A-Za-z0-9]{1,6})$/) || [, ""])[1].toLowerCase(),
+      bytes: Number(r.BodyLength) || 0, created: r.CreatedDate || null, ...where(r.ParentId) });
+  }
+  return out.sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")));
+}
+/* The download path for ONE listed file, or null when the id isn't in the list (never fetch an id the caller made up). */
+export function filePath(files, id) {
+  const f = (files || []).find((x) => x && x.id === String(id || "").trim());
+  if (!f) return null;
+  if (f.kind === "file") return SF_ID.test(f.versionId || "") ? { file: f, path: `/services/data/v60.0/sobjects/ContentVersion/${f.versionId}/VersionData` } : null;
+  return { file: f, path: `/services/data/v60.0/sobjects/Attachment/${f.id}/Body` };
+}

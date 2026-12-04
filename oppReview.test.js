@@ -97,3 +97,40 @@ test("takeoff subject: a budget built from it counts, as does its own stamp", ()
   const r = budgetOpportunities({ subject: "takeoff", budgetOpp: { id: A, number: "7701" }, takeoffOpp: { id: C } });
   assert.deepEqual(r.packages.map((p) => [p.id, p.source]), [[A, "budget"], [C, "takeoff"]]);
 });
+
+// ── files on the deals (Jed 2026-12-04: the builder's BOQ is usually an attachment) ──────────────────
+import { buildFileQueries, shapeFiles, filePath, FILE_LIMIT } from "./oppReview.js";
+const OPP = "0065g00000AbCdEAAA", EML = "02s5g00000XyZ12AAA";
+test("file queries: Files and Attachments, on the opps and their emails, ids validated", () => {
+  const q = buildFileQueries([OPP, EML, "x' OR Id != '", OPP, ""]);
+  assert.deepEqual(q.ids, [OPP, EML]);
+  assert.ok(q.content[0].endsWith(`FROM ContentDocumentLink WHERE LinkedEntityId IN ('${OPP}', '${EML}') LIMIT ${FILE_LIMIT}`), q.content[0]);
+  assert.match(q.attachments[0], /FROM Attachment WHERE ParentId IN \('0065g00000AbCdEAAA', '02s5g00000XyZ12AAA'\)/);
+  assert.doesNotMatch(q.content[0] + q.attachments[0], /OR Id/);
+  assert.equal(buildFileQueries([]), null);
+  assert.equal(buildFileQueries(["nope"]), null);
+});
+const CD = (id, parent, title, ext, at, ver = "0685g00000VvVvVAAA") => ({ ContentDocumentId: id, LinkedEntityId: parent,
+  ContentDocument: { Title: title, FileExtension: ext, ContentSize: 2048, LatestPublishedVersionId: ver, CreatedDate: at } });
+test("files: one list, newest first, saying whether each hangs off the opportunity or an email", () => {
+  const files = shapeFiles(
+    [CD("0695g00000AAAAAAAA", OPP, "Builder BOQ", "xlsx", "2026-11-02T00:00:00Z"), CD("0695g00000BBBBBBBB", EML, "Scope", "pdf", "2026-11-20T00:00:00Z"),
+     CD("0695g00000AAAAAAAA", EML, "Builder BOQ", "xlsx", "2026-11-02T00:00:00Z")],
+    [{ Id: "00P5g00000CCCCCCCC", ParentId: EML, Name: "Addendum 2.PDF", BodyLength: 99, CreatedDate: "2026-11-10T00:00:00Z" }],
+    [OPP], [{ Id: EML, Subject: "RE: Tender – glazing scope" }]);
+  assert.deepEqual(files.map((f) => f.name), ["Scope.pdf", "Addendum 2.PDF", "Builder BOQ.xlsx"]);
+  assert.equal(files.length, 3, "a file linked to both the opp and an email is listed once");
+  const boq = files.find((f) => f.ext === "xlsx");
+  assert.equal(boq.on, "opportunity");
+  const add = files.find((f) => f.kind === "attachment");
+  assert.equal(add.on, "email"); assert.equal(add.emailSubject, "RE: Tender – glazing scope"); assert.equal(add.ext, "pdf");
+});
+test("download: only a LISTED file, by its own path; an id the caller made up is refused", () => {
+  const files = shapeFiles([CD("0695g00000AAAAAAAA", OPP, "BOQ", "xlsx", "2026-11-02T00:00:00Z")],
+    [{ Id: "00P5g00000CCCCCCCC", ParentId: OPP, Name: "a.pdf", BodyLength: 1, CreatedDate: "2026-11-01T00:00:00Z" }], [OPP], []);
+  assert.equal(filePath(files, "0695g00000AAAAAAAA").path, "/services/data/v60.0/sobjects/ContentVersion/0685g00000VvVvVAAA/VersionData");
+  assert.equal(filePath(files, "00P5g00000CCCCCCCC").path, "/services/data/v60.0/sobjects/Attachment/00P5g00000CCCCCCCC/Body");
+  assert.equal(filePath(files, "0695g00000ZZZZZZZZ"), null);
+  assert.equal(filePath(files, "../../query?q=SELECT"), null);
+  assert.equal(filePath([], ""), null);
+});
