@@ -66,3 +66,36 @@ test("token use adds up across calls", () => {
   const t = addUsage(addUsage(null, { input_tokens: 10, output_tokens: 5 }), { input_tokens: 3, cache_read_input_tokens: 7 });
   assert.deepEqual(t, { input_tokens: 13, output_tokens: 5, cache_read_input_tokens: 7, cache_creation_input_tokens: 0, calls: 2 });
 });
+
+test("stock_app: the project's sheets in stock + on order, counted like the Stock screen (6163, 8 Dec 2026)", async () => {
+  const { stockApp } = await import("./panelRun.js");
+  const P = "pmp_tmdih107";
+  const L = (status, po, colour, size, o, d, u, project_id = P) => ({ project_id, status, po_number: po, brand: "Vitracore G2", colour, size, qty_ordered: String(o), qty_delivered: String(d), qty_used: String(u) });
+  const sa = stockApp([
+    L("in_stock", "PO15608", "Monument Grey", "4000x1250", 20, 20, 20),     // used up
+    L("in_stock", "PO15749", "Monument Grey", "4000x1500", 15, 15, 10),     // 5 left
+    L("in_stock", "PO14884", "Monument Grey", "3200x1250", 15, 15, 12),     // 3 left
+    L("in_stock", "", "Monument Grey", "1008 X 1250", 1, 1, 0),             // an offcut - not a sheet
+    L("in_stock", "", "Classic Beige", "2380 X 1250 & 4000 X 515 (L-Shaped)", 1, 1, 0),
+    L("ordered", "PO15921", "Monument Grey", "4000x1250", 6, 0, 0),
+    L("ordered", "PO15921", "Frost White", "1250x3200", 5, 2, 0),           // part delivered: 3 still owed; size either way round
+    L("submitted", "", "Classic Beige", "4000x1250", 2, 0, 0),
+    L("spare", "", "Frost White", "2500x1500", 12, 12, 4),                  // a spare is stock like any other
+    L("in_stock", "PO1", "Monument Grey", "4000x1250", 9, 9, 0, "pmp_other"), // another project's
+  ], { projectId: P, asOf: "2026-12-08T09:00:00Z" });
+  assert.deepEqual(sa.in_stock, { "Monument Grey": { "4000x1500": 5, "3200x1250": 3 }, "Frost White": { "2500x1500": 8 } });
+  assert.deepEqual(sa.on_order.map((o) => [o.po, o.colour, o.size, o.qty]), [
+    ["PO15921", "Monument Grey", "4000x1250", 6], ["PO15921", "Frost White", "3200x1250", 3], ["PO not yet assigned", "Classic Beige", "4000x1250", 2]]);
+  assert.equal(sa.as_of, "2026-12-08T09:00:00Z");
+  assert.equal(stockApp([], { projectId: P }), null);
+  assert.equal(stockApp([L("ordered", "PO1", "X", "4000x1250", 1, 0, 0)], { projectId: null }), null);
+});
+
+test("job.json carries stock_app only when there is one; settings.stock is left alone", async () => {
+  const { jobJson } = await import("./panelRun.js");
+  const job = { name: "6197", settings: { stock: { White: { "3200x1250": 28 } } } };
+  assert.equal("stock_app" in jobJson(job, []), false);
+  const j = jobJson(job, [], {}, { as_of: "x", in_stock: {}, on_order: [] });
+  assert.deepEqual(j.stock_app, { as_of: "x", in_stock: {}, on_order: [] });
+  assert.deepEqual(j.settings.stock, { White: { "3200x1250": 28 } });
+});

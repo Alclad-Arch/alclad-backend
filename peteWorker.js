@@ -16,7 +16,7 @@
 import crypto from "crypto";
 import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { panelTargets } from "./panelWorker.js";
-import { jobJson } from "./panelRun.js";
+import { jobJson, stockApp } from "./panelRun.js";
 import { runFolderTool, FOLDER_TOOL_NAMES } from "./peteFolder.js";
 import { peteSystem, userTurn, withUserTurn, peteRequest, replyOf, noteOf, turnFileIds, chatFilePath, PETE_MAX_CALLS, PETE_LEASE_MS } from "./peteTurn.js";
 
@@ -51,7 +51,12 @@ async function uploadOnce(db, anthropic, uploads, key, { bucket, path, name, mim
 // the job's own files for a NEW container: job.json, and the current Main Drawing File
 async function jobUploads(db, anthropic, job) {
   const { data: sets } = await db.from("panel_sets").select("no, label, set_m2, status").eq("job_id", job.id).order("no").then((r) => r, () => ({ data: [] }));
-  const jf = await anthropic.files.upload({ file: await toFile(Buffer.from(JSON.stringify(jobJson(job, sets || []), null, 2)), "job.json", { type: "application/json" }) });
+  // the project's sheets in stock + on order, from the stock app (nest drawn panels - stockApp in panelRun.js)
+  const { data: lines } = job.pm_project_id
+    ? await db.from("stock_lines").select("project_id, status, po_number, brand, colour, size, qty_ordered, qty_delivered, qty_used").eq("project_id", job.pm_project_id).then((r) => r, () => ({ data: [] }))
+    : { data: [] };
+  const sa = stockApp(lines || [], { projectId: job.pm_project_id });
+  const jf = await anthropic.files.upload({ file: await toFile(Buffer.from(JSON.stringify(jobJson(job, sets || [], {}, sa), null, 2)), "job.json", { type: "application/json" }) });
   const ids = [jf.id];
   if (job.current_main_file_id) {
     const { data: mf } = await db.from("panel_files").select("name, storage_path, mime").eq("id", job.current_main_file_id).maybeSingle();

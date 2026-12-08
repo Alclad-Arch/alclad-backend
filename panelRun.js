@@ -26,9 +26,10 @@ export function taskText(mode, x = {}) {
 // job.json — app-contract.md §3, from the panel_jobs row (+ its sets)
 /* `batch`: what this batch of sheets says over the job's settings — its sheet view (Jed 2026-10-30: "Sheets
    could potentially come in different orientations for the same job"), chosen at Draft these. */
-export function jobJson(job, sets = [], batch = {}) {
+export function jobJson(job, sets = [], batch = {}, stockApp = null) {
   const over = batch && (batch.sheet_view === 'front' || batch.sheet_view === 'rear') ? { sheet_view: batch.sheet_view } : {};
   return {
+    ...(stockApp ? { stock_app: stockApp } : {}),
     settings: { job: job.name, ...(job.settings || {}), ...over },
     settings_confirmed: !!job.settings_confirmed,
     notes: job.notes || [],
@@ -38,6 +39,38 @@ export function jobJson(job, sets = [], batch = {}) {
     running_total_m2: Number(job.running_total_m2 || 0),
     offcuts: job.offcuts || [],
   };
+}
+
+/* THE JOB'S SHEETS FROM THE STOCK APP (Jed 2026-12-08, 6163 OF1: "nest onto the stock and on-order sheets" - Pete
+   asked whether to count PO15921's sheets because he couldn't see them). job.json "stock_app": what the project's
+   stock_lines hold, counted the way the Stock screen counts them (src/stock/model.js): an open line (submitted /
+   ordered / legacy on_order) is ON ORDER for what's still owed (ordered - delivered); any other line is IN STOCK for
+   delivered - used. Full sheets only (2500 / 3200 / 4000 long) - odd sizes are offcuts, left to the job's offcut
+   library. Additive: settings.stock (the reservation someone set on the job) is untouched; only the "nest drawn
+   panels" mode reads stock_app (skill app-contract.md section 3). null when the job has no project or no lines. */
+const OPEN = new Set(["submitted", "ordered", "on_order"]);
+const n0 = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
+export function stockApp(lines, { projectId, asOf = new Date().toISOString() } = {}) {
+  if (!projectId) return null;
+  const inStock = {}, onOrder = [];
+  for (const l of lines || []) {
+    if (!l || l.project_id !== projectId) continue;
+    const m = /^\s*(\d+)\s*[x×]\s*(\d+)\s*$/i.exec(String(l.size || ""));
+    if (!m) continue;
+    const a = Math.max(+m[1], +m[2]), b = Math.min(+m[1], +m[2]);
+    if (![2500, 3200, 4000].includes(a)) continue;
+    const size = `${a}x${b}`, colour = String(l.colour || "").trim();
+    if (!colour) continue;
+    if (OPEN.has(l.status)) {
+      const q = Math.max(0, n0(l.qty_ordered) - n0(l.qty_delivered));
+      if (q > 0) onOrder.push({ po: String(l.po_number || "").trim() || "PO not yet assigned", colour, size, qty: q, ...(l.brand ? { brand: l.brand } : {}) });
+    } else {
+      const q = Math.max(0, n0(l.qty_delivered) - n0(l.qty_used));
+      if (q > 0) { inStock[colour] = inStock[colour] || {}; inStock[colour][size] = (inStock[colour][size] || 0) + q; }
+    }
+  }
+  if (!Object.keys(inStock).length && !onOrder.length) return null;
+  return { as_of: asOf, in_stock: inStock, on_order: onOrder };
 }
 
 // the first (and only) user message: the sheets for Claude to SEE, the files for its scripts, the task

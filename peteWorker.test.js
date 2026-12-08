@@ -227,9 +227,11 @@ test("a DXF they attach goes into his container only; a PDF is read, a photo is 
   assert.match(peteSystem({ job: { name: "6163" } }), /A DXF they attach is not shown to you/);
 });
 
-test("his brief reads a drafter's DXF by our layers: MILL-E closed outlines are panels, layer 0 never is (Jed 2026-12-08)", () => {
+test("a drafter's DXF: his brief hands it to the skill's section D - the layer rules live in the skill now (Jed 2026-12-08)", () => {
   const s = peteSystem({ job: { name: "6163" } });
-  assert.match(s, /CLOSED outline on MILL-E/);
-  assert.match(s, /LAYER 0 IS NEVER A PANEL/);
-  assert.match(s, /join the segments into closed loops/);
+  assert.match(s, /section D/);
+  assert.match(s, /nest_drawn\.py/);
+  assert.match(s, /DRAFT until they say approved/);
+  assert.match(s, /stock_app/);
+  assert.doesNotMatch(s, /LAYER 0 IS NEVER A PANEL/);      // one source: skill SKILL.md section D + standards §8
 });
