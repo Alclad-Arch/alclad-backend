@@ -209,3 +209,20 @@ test("a folder tool in a turn: run on the job, answered, and the turn carries on
   assert.match(res.content, /isn't linked to a hub project/);                      // the seeded job has no hub project
   assert.match(db.T.pete_chats[0].messages.at(-1).text, /isn't linked/);
 });
+
+test("a DXF they attach goes into his container only; a PDF is read, a photo is looked at (Jed 2026-12-08, 6163 Hale)", () => {
+  const ids = {
+    s1: { file_id: "f_dxf", name: "Claude to Nest 8-12-26-1.dxf", mime: "application/dxf" },
+    s2: { file_id: "f_pdf", name: "sheet.pdf", mime: "application/pdf" },
+    s3: { file_id: "f_jpg", name: "photo.jpg", mime: "image/jpeg" },
+    s4: { file_id: "f_old", name: "old.dxf", mime: null },
+  };
+  const blocks = userTurn([{ role: "user", by: "Jed", text: "nest this", sheets: ["s1", "s2", "s3", "s4"] }], ids);
+  const of = (id) => blocks.filter((b) => (b.source && b.source.file_id === id) || b.file_id === id).map((b) => b.type);
+  assert.deepEqual(of("f_dxf"), ["container_upload"]);
+  assert.deepEqual(of("f_old"), ["container_upload"]);
+  assert.deepEqual(of("f_pdf"), ["document", "container_upload"]);
+  assert.deepEqual(of("f_jpg"), ["image", "container_upload"]);
+  assert.match(blocks.at(-1).text, /Claude to Nest 8-12-26-1\.dxf/);
+  assert.match(peteSystem({ job: { name: "6163" } }), /A DXF they attach is not shown to you/);
+});

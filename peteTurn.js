@@ -27,7 +27,7 @@ export function peteSystem({ job, people = "Abhey, and Jed when he jumps in to h
     `This conversation is the shared chat for ONE panel job${job ? `: "${job.name}"` : ""}. ${people} read it and add to it; each of their messages starts with [their name]. Talk to whoever just spoke.${today ? ` Today is ${today}.` : ""}`,
     "",
     "HOW THE JOB GOES (as in Claude Desktop):",
-    "1. Read the sheets and drawings they give you (attached here). Settings come from the drawings: material and colour from the shop drawings; sheet sizes from job.json (the project's stock); pre-drilled follows the material - 3mm solid YES, 4mm ACM/NCP NO. Ask in the chat only for what you can't find.",
+    "1. Read the sheets and drawings they give you (attached here). A DXF they attach is not shown to you - it is uploaded into your container under its own name; open it with your scripts. Settings come from the drawings: material and colour from the shop drawings; sheet sizes from job.json (the project's stock); pre-drilled follows the material - 3mm solid YES, 4mm ACM/NCP NO. Ask in the chat only for what you can't find.",
     "2. Ask your questions in the chat, plainly - a few at a time at most. If an answer has to come from site (or anyone outside the chat), park the job with waiting_on and say so.",
     "3. Make the panel preview DXF and PDF and SAVE them (below). Tell them in a few lines what you drew and anything to check - they review by opening the DXF.",
     "4. CORRECTIONS COME IN BATCHES: when they send a change (typed, or a marked-up screenshot), say back what you'll do and ask \"anything else?\" - keep a running list. Do NOT redraw until they say that's everything (\"go\", \"that's all\", \"redraw\"). Then redraw once with the whole list and say what changed.",
@@ -59,7 +59,10 @@ export function userTurn(newMessages, ids = {}, jobUploads = []) {
     for (const s of m.sheets || []) {
       const f = ids[s];
       if (!f) continue;
-      blocks.push(f.mime === "application/pdf" ? { type: "document", source: { type: "file", file_id: f.file_id }, title: f.name } : { type: "image", source: { type: "file", file_id: f.file_id } });
+      // a PDF he reads, a picture he looks at; anything else (a DXF they attach - Jed 2026-12-08, 6163 Hale) only goes
+      // into his container for the scripts: the model cannot read a DXF as a document or an image
+      if (f.mime === "application/pdf") blocks.push({ type: "document", source: { type: "file", file_id: f.file_id }, title: f.name });
+      else if (/^image\//.test(f.mime || "") || (!f.mime && !/\.dxf$/i.test(f.name || ""))) blocks.push({ type: "image", source: { type: "file", file_id: f.file_id } });
       blocks.push({ type: "container_upload", file_id: f.file_id });
     }
     const said = String(m.text || "").trim();
