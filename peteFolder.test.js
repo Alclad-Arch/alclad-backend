@@ -77,7 +77,7 @@ test("the tools, on THIS job only", async () => {
   assert.equal(chk.split("\n").length, 1); assert.match(chk, /^P\.dxf: written to G/);           // the latest copy only; never another chat's
   assert.match(await runFolderTool(d, { job: { id: "pj_2", pm_project_id: null }, chatId: "c1" }, "look_in_job_folder", { folder: "all" }), /isn't linked to a hub project/);
   assert.match(await runFolderTool(d, { job: { id: "pj_3", pm_project_id: "hub_none" }, chatId: "c1" }, "look_in_job_folder", { folder: "all" }), /no G folder linked yet/);
-  assert.deepEqual(FOLDER_TOOLS.map((t) => t.name), ["look_in_job_folder", "read_job_document", "check_files_on_g"]);
+  assert.deepEqual(FOLDER_TOOLS.map((t) => t.name), ["look_in_job_folder", "read_job_document", "check_files_on_g", "bring_in_from_g"]);
 });
 
 // Jed 2026-11-30, 6197: 1,374 files in the index, the API returns 1,000 a request — Pete said Cladding was empty
@@ -89,4 +89,53 @@ test("a job with more than 1,000 indexed files: every one is read (pages), so Cl
   assert.match(list, /^1 file/); assert.match(list, /Abhey - Storage King Croydon\.dxf/);
   assert.deepEqual(d.calls.filter((c) => c[1] === "range").map((c) => c[2]), [0, 1000]);   // two pages, then stops
   assert.match(await runFolderTool(d, { job: { id: "pj", pm_project_id: "hub_6197" }, chatId: "c" }, "read_job_document", { path: late.rel_path }), /no text in the index/);
+});
+
+// ── bringing files in from G (Jed 2026-12-08: open files straight from G, as Claude Desktop does) ──
+test("bring_in_from_g: finds the file by its job path, refuses what he can't open, never asks twice", async () => {
+  const { gFetchPlan, PETE_G_EXT } = await import("./peteFolder.js");
+  const B = String.fromCharCode(92);
+  const j = (...p) => p.join(B);
+  const gp = new Map([["f1", j("G:", "Project Delivery", "Projects", "6163 Hale Oakleigh South")]]);
+  const files = [
+    { id: "a", folder_id: "f1", rel_path: j("7. Drawings", "7. Cladding", "1. Fab Drawings", "Claude DXFs", "Claude to Nest 8-12-26-1.dxf"), name: "Claude to Nest 8-12-26-1.dxf", size_bytes: 2.5e6 },
+    { id: "b", folder_id: "f1", rel_path: j("7. Drawings", "Abhey - Hale Oakleigh.dwg"), name: "Abhey - Hale Oakleigh.dwg", size_bytes: 9e6 },
+    { id: "c", folder_id: "f1", rel_path: j("7. Drawings", "huge.pdf"), name: "huge.pdf", size_bytes: 90e6 },
+    { id: "d", folder_id: "f1", rel_path: j("site", "sheet.JPG"), name: "sheet.JPG", size_bytes: 1e6 },
+  ];
+  const plan = gFetchPlan([
+    j("7. Drawings", "7. Cladding", "1. Fab Drawings", "Claude DXFs", "claude to nest 8-12-26-1.dxf"),   // case doesn't matter
+    j("7. Drawings", "Abhey - Hale Oakleigh.dwg"),
+    j("7. Drawings", "huge.pdf"),
+    "nowhere.dxf",
+    j("site", "sheet.JPG"),
+    j("7. Drawings", "7. Cladding", "1. Fab Drawings", "Claude DXFs", "Claude to Nest 8-12-26-1.dxf"),   // the same file twice
+  ], files, gp, new Set(["d"]));
+  assert.equal(plan.length, 5);                       // at most 5 per ask
+  assert.deepEqual(plan.map((p) => p.ok), [true, false, false, false, false]);
+  assert.deepEqual(plan[0].row, { project_file_id: "a", folder_id: "f1", rel_path: files[0].rel_path, name: files[0].name });
+  assert.match(plan[1].why, /\.dwg.*ask them for the DXF/);
+  assert.match(plan[2].why, /too big/);
+  assert.match(plan[3].why, /not in the job's folder index/);
+  assert.match(plan[4].why, /already on its way/);
+  assert.ok(PETE_G_EXT.includes("dxf") && !PETE_G_EXT.includes("dwg"));
+});
+
+test("bring_in_from_g: queues the request for THIS chat and job, and tells him to end his turn", async () => {
+  const { runFolderTool } = await import("./peteFolder.js");
+  const B = String.fromCharCode(92);
+  const inserted = [];
+  const q = (data) => { const o = { select: () => o, eq: () => o, in: () => o, order: () => o, range: () => Promise.resolve({ data, error: null }), then: (r) => r({ data, error: null }) }; return o; };
+  const db = { from: (t) => {
+    if (t === "project_folders") return q([{ id: "f1", g_path: "G:" + B + "Project Delivery" + B + "Projects" + B + "6163 X", status: "ready" }]);
+    if (t === "project_files") return q([{ id: "a", folder_id: "f1", rel_path: "x" + B + "n.dxf", name: "n.dxf", size_bytes: 10 }]);
+    if (t === "panel_g_fetches") return { ...q([]), insert: (rows) => { inserted.push(...rows); return Promise.resolve({ error: null }); } };
+    throw new Error("unexpected table " + t);
+  } };
+  const out = await runFolderTool(db, { job: { id: "pj_1", pm_project_id: "pmp_1" }, chatId: "chat-1" }, "bring_in_from_g", { paths: ["x" + B + "n.dxf"] });
+  assert.match(out, /asked for/);
+  assert.match(out, /End your turn now/);
+  assert.deepEqual(inserted, [{ project_file_id: "a", folder_id: "f1", rel_path: "x" + B + "n.dxf", name: "n.dxf", job_id: "pj_1", chat_id: "chat-1", requested_by: "Pete" }]);
+  const none = await runFolderTool(db, { job: { id: "pj_2", pm_project_id: null }, chatId: "c" }, "bring_in_from_g", { paths: ["a.dxf"] });
+  assert.match(none, /isn't linked to a hub project/);
 });

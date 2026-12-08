@@ -101,7 +101,7 @@ test("a turn: their words with names, pictures and sheets; the job's files in a 
   assert.deepEqual(first.messages[0].content.map((b) => b.type), ["container_upload", "image", "document", "container_upload", "text"]);
   assert.match(first.messages[0].content.at(-1).text, /^\[Abhey\] Draft the OF2 South sheets\n\(attached: 1 screenshot; sheets: OF2 South\.pdf\)/);
   assert.deepEqual(claude.uploads, ["1-0.png", "OF2 South.pdf", "job.json"]);       // pictures, sheets, then the job's file
-  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "waiting_on", "look_in_job_folder", "read_job_document", "check_files_on_g"]);
+  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "waiting_on", "look_in_job_folder", "read_job_document", "check_files_on_g", "bring_in_from_g"]);
   assert.equal(first.container.skills[0].skill_id, "skill_test");
   assert.match(first.system, /6163 Hale Oakleigh South/); assert.match(first.system, /CORRECTIONS COME IN BATCHES/);
   assert.equal(claude.calls[1].container.id, "cntr_1");                               // the container is kept
@@ -224,7 +224,7 @@ test("a DXF they attach goes into his container only; a PDF is read, a photo is 
   assert.deepEqual(of("f_pdf"), ["document", "container_upload"]);
   assert.deepEqual(of("f_jpg"), ["image", "container_upload"]);
   assert.match(blocks.at(-1).text, /Claude to Nest 8-12-26-1\.dxf/);
-  assert.match(peteSystem({ job: { name: "6163" } }), /A DXF they attach is not shown to you/);
+  assert.match(peteSystem({ job: { name: "6163" } }), /A DXF they attach \(or you bring in from G\) is not shown to you/);
 });
 
 test("a drafter's DXF: his brief hands it to the skill's section D - the layer rules live in the skill now (Jed 2026-12-08)", () => {
@@ -234,4 +234,10 @@ test("a drafter's DXF: his brief hands it to the skill's section D - the layer r
   assert.match(s, /DRAFT until they say approved/);
   assert.match(s, /stock_app/);
   assert.doesNotMatch(s, /LAYER 0 IS NEVER A PANEL/);      // one source: skill SKILL.md section D + standards §8
+});
+
+test("his brief: a file named on G is brought in by him, not attached by them (Jed 2026-12-08)", () => {
+  const s = peteSystem({ job: { name: "6163" } });
+  assert.match(s, /bring_in_from_g OPENS a file/);
+  assert.match(s, /don't ask them to attach it/);
 });

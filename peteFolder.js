@@ -32,6 +32,12 @@ export const FOLDER_TOOLS = [
     description: "Did the files you saved in this chat reach the job's folder on G? For each: written (and when), kept beside a hand-edited copy (G had a version someone changed by hand, so yours went next to it as \"<name> (app).ext\" - tell them, and ask which to keep), failed (and why), or not yet (the file server copies new files every couple of minutes). Use it after saving, before you tell them the files are in Claude DXFs.",
     input_schema: { type: "object", properties: {}, required: [] },
   },
+  {
+    name: "bring_in_from_g",
+    description: "Bring files from the job's folder on G into this chat so your scripts can open them - a DXF to nest or check, a PDF or photo measure sheet, an Excel schedule - the way Claude Desktop opens a file on the computer. paths exactly as look_in_job_folder gives them (up to 5). The office file server READS them (it never changes anything on G) and posts them into this chat as a message from G, usually within 2-3 minutes; your next turn then has them in your container under their own names. After asking, end your turn: say which files you've asked for and that you'll carry on when they arrive. Don't ask again for a file that's on its way.",
+    input_schema: { type: "object", properties: {
+      paths: { type: "array", items: { type: "string" }, description: "Paths as look_in_job_folder lists them, e.g. 7. Drawings > 7. Cladding > 1. Fab Drawings > Claude DXFs > the file name, written with backslashes as listed." } }, required: ["paths"] },
+  },
 ];
 export const FOLDER_TOOL_NAMES = FOLDER_TOOLS.map((t) => t.name);
 
@@ -93,6 +99,29 @@ export async function allFiles(db, cols, folderIds) {
   return out;
 }
 
+/* BRINGING A FILE IN FROM G (Jed 2026-12-08: "Pete can ... access and open files straight from the G drive ... close to
+   how Claude Desktop works"). What Pete may ask for - what his scripts or eyes can use - and the size the file server
+   will carry. The docs-connector function holds the same list (_shared/docsConnector.js PETE_G_TYPES). */
+export const PETE_G_EXT = ["dxf", "pdf", "jpg", "jpeg", "png", "webp", "xlsx", "xls", "csv"];
+export const PETE_G_MAX_BYTES = 60e6;
+const extOf = (n) => (/\.([A-Za-z0-9]{1,8})$/.exec(String(n || "")) || [])[1]?.toLowerCase() || "";
+/* Pure: each asked-for path -> { path, ok, row? , why? }. files: index rows (id, folder_id, rel_path, name, size_bytes);
+   gp: folder id -> its g_path; pending: project_file ids already on their way to this chat. */
+export function gFetchPlan(paths, files, gp, pending = new Set()) {
+  const seen = new Set();
+  return (paths || []).slice(0, 5).map((raw) => {
+    const want = lower(raw);
+    const hit = (files || []).find((r) => lower(jobPath(gp.get(r.folder_id), r.rel_path)) === want) || (files || []).find((r) => lower(r.rel_path) === want);
+    if (!hit) return { path: raw, ok: false, why: "not in the job's folder index - use look_in_job_folder for the exact path" };
+    const shown = jobPath(gp.get(hit.folder_id), hit.rel_path);
+    if (!PETE_G_EXT.includes(extOf(hit.name))) return { path: shown, ok: false, why: `a .${extOf(hit.name) || "?"} file - only ${PETE_G_EXT.join(", ")} can be brought in (a DWG: ask them for the DXF)` };
+    if (hit.size_bytes != null && hit.size_bytes > PETE_G_MAX_BYTES) return { path: shown, ok: false, why: `too big to bring in (${Math.round(hit.size_bytes / 1e6)} MB)` };
+    if (pending.has(hit.id) || seen.has(hit.id)) return { path: shown, ok: false, why: "already on its way to this chat" };
+    seen.add(hit.id);
+    return { path: shown, ok: true, row: { project_file_id: hit.id, folder_id: hit.folder_id, rel_path: hit.rel_path, name: hit.name } };
+  });
+}
+
 /* The tools, run as the worker (service role) but only ever on THIS chat's job: its hub project's linked folders, its
    own saved files. Returns the text for the tool_result. */
 export async function runFolderTool(db, { job, chatId }, name, input = {}) {
@@ -123,6 +152,20 @@ export async function runFolderTool(db, { job, chatId }, name, input = {}) {
     let out = "", n = 0;
     for (const c of ch || []) { const add = `${c.page != null ? `[page ${c.page}] ` : ""}${c.body}\n`; if (n + add.length > 40000) { out += "…(cut - the rest is longer than fits)"; break; } out += add; n += add.length; }
     return out.trim() || `${input.path}: no text came out of it.`;
+  }
+  if (name === "bring_in_from_g") {
+    const f = await folders(); if (f.none) return f.none;
+    const files = await allFiles(db, "id, folder_id, rel_path, name, size_bytes", f.list.map((x) => x.id));
+    const gp = new Map(f.list.map((x) => [x.id, x.g_path]));
+    const { data: waiting } = await db.from("panel_g_fetches").select("project_file_id").eq("chat_id", chatId).eq("status", "pending");
+    const plan = gFetchPlan(Array.isArray(input.paths) ? input.paths : [input.path].filter(Boolean), files, gp, new Set((waiting || []).map((w) => w.project_file_id)));
+    const go = plan.filter((p) => p.ok);
+    if (go.length) {
+      const { error } = await db.from("panel_g_fetches").insert(go.map((p) => ({ ...p.row, job_id: job.id, chat_id: chatId, requested_by: "Pete" })));
+      if (error) throw new Error("asking for the files: " + error.message);
+    }
+    return plan.map((p) => p.ok ? `${p.path}: asked for - the file server brings it into this chat as a message from G, usually within 2-3 minutes.` : `${p.path}: NOT asked for - ${p.why}.`).join("\n")
+      + (go.length ? "\nEnd your turn now and say what you've asked for; you'll carry on when it arrives." : "");
   }
   if (name === "check_files_on_g") {
     const { data: saved } = await db.from("panel_files").select("id, name, created_at").eq("chat_id", chatId).eq("kind", "chat_output").order("created_at", { ascending: false }).limit(60);
