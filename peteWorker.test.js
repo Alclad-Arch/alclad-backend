@@ -226,3 +226,10 @@ test("a DXF they attach goes into his container only; a PDF is read, a photo is 
   assert.match(blocks.at(-1).text, /Claude to Nest 8-12-26-1\.dxf/);
   assert.match(peteSystem({ job: { name: "6163" } }), /A DXF they attach is not shown to you/);
 });
+
+test("his brief reads a drafter's DXF by our layers: MILL-E closed outlines are panels, layer 0 never is (Jed 2026-12-08)", () => {
+  const s = peteSystem({ job: { name: "6163" } });
+  assert.match(s, /CLOSED outline on MILL-E/);
+  assert.match(s, /LAYER 0 IS NEVER A PANEL/);
+  assert.match(s, /join the segments into closed loops/);
+});
