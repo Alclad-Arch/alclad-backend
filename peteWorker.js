@@ -199,29 +199,50 @@ export async function processTurn(t, chat, anthropic, log = console) {
   }
 }
 
-export function startPeteWorker({ log = console, everyMs = 4000 } = {}) {
+/* SEVERAL TURNS AT ONCE (Jed 9 Dec 2026: "we'd like it to be able to run multiple at once like the other agents can").
+   It used to take one turn at a time across every chat, so a 6163 nest waited 20 minutes behind a 6197 draft. Now up to
+   `max` turns run together (PETE_CONCURRENCY, default 3). pete_claim_turn takes a chat FOR UPDATE SKIP LOCKED and marks it
+   running, so a chat is never run twice; each chat still has one turn at a time. A turn is mostly waiting on Anthropic
+   (the drafting runs in its container), so a few at once costs the server little. */
+export function makePeteTick({ targets, claim, runOne, max = 3, log = console }) {
+  let running = 0, claiming = false;
+  const tick = async () => {
+    if (claiming) return;
+    claiming = true;
+    try {
+      for (const t of targets) {
+        while (running < max) {
+          let chat;
+          try { chat = await claim(t); } catch (e) { log.error(`[pete] ${t.name} claim: ${(e && e.message) || e}`); break; }
+          if (!chat) break;
+          running++;
+          Promise.resolve().then(() => runOne(t, chat)).catch((e) => log.error("[pete] turn:", e && e.message))
+            .finally(() => { running--; setTimeout(tick, 0); });
+        }
+      }
+    } finally { claiming = false; }
+  };
+  tick.running = () => running;
+  return tick;
+}
+
+export function startPeteWorker({ log = console, everyMs = 4000, max = Number(process.env.PETE_CONCURRENCY) || 3 } = {}) {
   if (process.env.PETE_WORKER !== "on") { log.log("[pete] worker off (set PETE_WORKER=on)"); return null; }
   const targets = peteTargets();
   const anthropic = process.env.ANTHROPIC_API_KEY ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY }) : null;
-  let busy = false;
-  const tick = async () => {
-    if (busy) return;
-    busy = true;
-    try {
-      for (const t of targets) {
-        const { data, error } = await t.db.rpc("pete_claim_turn", { p_worker: WORKER_ID, p_lease_seconds: LEASE_S });
-        if (error) { if (!/pete_claim_turn/.test(error.message)) log.error(`[pete] ${t.name} claim: ${error.message}`); continue; }
-        const chat = Array.isArray(data) ? data[0] : data;
-        if (!chat) continue;
-        if (!anthropic) { await save(t.db, chat.id, [{ role: "event", text: "Pete can't run: ANTHROPIC_API_KEY is not set on the worker.", at: new Date().toISOString() }], { turn_error: "no API key" }, "failed").catch(() => {}); continue; }
-        await processTurn(t, chat, anthropic, log);
-      }
-    } catch (e) { log.error("[pete] tick:", e && e.message); }
-    busy = false;
+  const claim = async (t) => {
+    const { data, error } = await t.db.rpc("pete_claim_turn", { p_worker: WORKER_ID, p_lease_seconds: LEASE_S });
+    if (error) { if (!/pete_claim_turn/.test(error.message)) throw error; return null; }
+    return Array.isArray(data) ? data[0] : data;
   };
+  const runOne = async (t, chat) => {
+    if (!anthropic) { await save(t.db, chat.id, [{ role: "event", text: "Pete can't run: ANTHROPIC_API_KEY is not set on the worker.", at: new Date().toISOString() }], { turn_error: "no API key" }, "failed").catch(() => {}); return; }
+    await processTurn(t, chat, anthropic, log);
+  };
+  const tick = makePeteTick({ targets, claim, runOne, max, log });
   const timer = setInterval(tick, everyMs);
   timer.unref && timer.unref();
   setTimeout(tick, 3000).unref();
-  log.log(`[pete] worker ${WORKER_ID} on - ${targets.map((x) => x.name).join(" + ") || "no database"}`);
+  log.log(`[pete] worker ${WORKER_ID} on - ${targets.map((x) => x.name).join(" + ") || "no database"} - up to ${max} turns at once`);
   return { tick };
 }

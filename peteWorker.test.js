@@ -241,3 +241,24 @@ test("his brief: a file named on G is brought in by him, not attached by them (J
   assert.match(s, /bring_in_from_g OPENS a file/);
   assert.match(s, /don't ask them to attach it/);
 });
+
+// ── several turns at once (Jed 9 Dec 2026: a 6163 nest waited 20 min behind a 6197 draft) ──
+test("the worker runs up to `max` turns at once, and a finished or failed turn frees its slot", async () => {
+  const { makePeteTick } = await import("./peteWorker.js");
+  const queue = ["c1", "c2", "c3", "c4"];
+  const started = [], finish = {};
+  const claim = async () => { const id = queue.shift(); return id ? { id } : null; };
+  const runOne = (t, chat) => new Promise((res, rej) => { started.push(chat.id); finish[chat.id] = { res, rej }; });
+  const quiet = { error() {}, log() {} };
+  const tick = makePeteTick({ targets: [{ name: "prod" }], claim, runOne, max: 3, log: quiet });
+  await tick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(started, ["c1", "c2", "c3"], "three at once, not one");
+  assert.equal(tick.running(), 3);
+  finish.c2.rej(new Error("boom"));                     // a failed turn still frees its slot
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(started, ["c1", "c2", "c3", "c4"], "the fourth starts when a slot frees");
+  for (const k of ["c1", "c3", "c4"]) finish[k].res();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tick.running(), 0);
+});
