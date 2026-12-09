@@ -205,25 +205,38 @@ export async function processTurn(t, chat, anthropic, log = console) {
    running, so a chat is never run twice; each chat still has one turn at a time. A turn is mostly waiting on Anthropic
    (the drafting runs in its container), so a few at once costs the server little. */
 export function makePeteTick({ targets, claim, runOne, max = 3, log = console }) {
-  let running = 0, claiming = false;
+  let claiming = false;
+  const active = new Set();                    // chats this process is running now
   const tick = async () => {
     if (claiming) return;
     claiming = true;
     try {
       for (const t of targets) {
-        while (running < max) {
+        while (active.size < max) {
           let chat;
           try { chat = await claim(t); } catch (e) { log.error(`[pete] ${t.name} claim: ${(e && e.message) || e}`); break; }
           if (!chat) break;
-          running++;
+          const key = `${t.name}:${chat.id}`;
+          // ⚠ 9 Dec 2026 (6163): a long call outlived the lease, this process had free slots and claimed its OWN running
+          // turn again - two copies, three full replies. Never start a second copy here; the claim renewed the lease.
+          if (active.has(key)) { log.log(`[pete] ${t.name} chat ${chat.id} is already running here - not starting it twice`); continue; }
+          active.add(key);
           Promise.resolve().then(() => runOne(t, chat)).catch((e) => log.error("[pete] turn:", e && e.message))
-            .finally(() => { running--; setTimeout(tick, 0); });
+            .finally(() => { active.delete(key); setTimeout(tick, 0); });
         }
       }
     } finally { claiming = false; }
   };
-  tick.running = () => running;
+  tick.running = () => active.size;
   return tick;
+}
+
+/* The lease is renewed on every save, but one call (a long nest in the container) can run past it. While a turn runs,
+   renew it every third of the lease so no other worker - or this one - takes the turn over. */
+export function withLeaseHeartbeat(renew, run, everyMs = Math.round(PETE_LEASE_MS / 3), log = console) {
+  const timer = setInterval(() => { Promise.resolve().then(renew).catch((e) => log.error("[pete] lease renew:", e && e.message)); }, everyMs);
+  timer.unref && timer.unref();
+  return Promise.resolve().then(run).finally(() => clearInterval(timer));
 }
 
 export function startPeteWorker({ log = console, everyMs = 4000, max = Number(process.env.PETE_CONCURRENCY) || 3 } = {}) {
@@ -237,7 +250,7 @@ export function startPeteWorker({ log = console, everyMs = 4000, max = Number(pr
   };
   const runOne = async (t, chat) => {
     if (!anthropic) { await save(t.db, chat.id, [{ role: "event", text: "Pete can't run: ANTHROPIC_API_KEY is not set on the worker.", at: new Date().toISOString() }], { turn_error: "no API key" }, "failed").catch(() => {}); return; }
-    await processTurn(t, chat, anthropic, log);
+    await withLeaseHeartbeat(() => save(t.db, chat.id), () => processTurn(t, chat, anthropic, log), undefined, log);
   };
   const tick = makePeteTick({ targets, claim, runOne, max, log });
   const timer = setInterval(tick, everyMs);

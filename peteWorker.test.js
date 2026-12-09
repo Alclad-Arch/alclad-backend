@@ -262,3 +262,37 @@ test("the worker runs up to `max` turns at once, and a finished or failed turn f
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(tick.running(), 0);
 });
+
+test("Pete never runs a second copy of a chat it is already running (6163, 9 Dec: lease ran out mid-call, 3 replies)", async () => {
+  const { makePeteTick } = await import("./peteWorker.js");
+  // the claim keeps handing back c1, as pete_claim_turn does once c1's lease has run out
+  let calls = 0;
+  const claim = async () => { calls++; return calls <= 3 ? { id: "c1" } : null; };
+  const started = [], finish = {};
+  const runOne = (t, chat) => new Promise((res) => { started.push(chat.id); finish[chat.id] = res; });
+  const quiet = { error() {}, log() {} };
+  const tick = makePeteTick({ targets: [{ name: "prod" }], claim, runOne, max: 3, log: quiet });
+  await tick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(started, ["c1"], "one copy only");
+  assert.equal(tick.running(), 1);
+  finish.c1();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tick.running(), 0);
+});
+
+test("the lease is renewed while a long turn runs, and stops when it ends", async () => {
+  const { withLeaseHeartbeat } = await import("./peteWorker.js");
+  let renewals = 0;
+  await withLeaseHeartbeat(() => { renewals++; }, () => new Promise((r) => setTimeout(r, 55)), 10, { error() {} });
+  const atEnd = renewals;
+  assert.ok(atEnd >= 3, `renewed during the turn (${atEnd})`);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(renewals, atEnd, "no renewals after the turn");
+  // a failed turn stops it too
+  let n = 0;
+  await assert.rejects(withLeaseHeartbeat(() => { n++; }, () => new Promise((_, j) => setTimeout(() => j(new Error("x")), 25)), 10, { error() {} }));
+  const after = n;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(n, after);
+});
