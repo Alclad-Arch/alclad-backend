@@ -34,7 +34,7 @@ export const FOLDER_TOOLS = [
   },
   {
     name: "bring_in_from_g",
-    description: "Bring files from the job's folder on G into this chat so your scripts can open them - a DXF to nest or check, a PDF or photo measure sheet, an Excel schedule - the way Claude Desktop opens a file on the computer. paths exactly as look_in_job_folder gives them (up to 5). The office file server READS them (it never changes anything on G) and posts them into this chat as a message from G, usually within 2-3 minutes; your next turn then has them in your container under their own names. After asking, end your turn: say which files you've asked for and that you'll carry on when they arrive. Don't ask again for a file that's on its way.",
+    description: "Bring files from the job's folder on G into this chat so your scripts can open them - a DXF to nest or check, a PDF or photo measure sheet, an Excel schedule - the way Claude Desktop opens a file on the computer. paths exactly as look_in_job_folder gives them (up to 5). The office file server READS them (it never changes anything on G) and posts them into this chat as a message from G, usually within a minute (a big file a little longer); your next turn then has them in your container under their own names. After asking, end your turn: say which files you've asked for and that you'll carry on when they arrive. Don't ask again for a file that's on its way.",
     input_schema: { type: "object", properties: {
       paths: { type: "array", items: { type: "string" }, description: "Paths as look_in_job_folder lists them, e.g. 7. Drawings > 7. Cladding > 1. Fab Drawings > Claude DXFs > the file name, written with backslashes as listed." } }, required: ["paths"] },
   },
@@ -164,7 +164,7 @@ export async function runFolderTool(db, { job, chatId }, name, input = {}) {
       const { error } = await db.from("panel_g_fetches").insert(go.map((p) => ({ ...p.row, job_id: job.id, chat_id: chatId, requested_by: "Pete" })));
       if (error) throw new Error("asking for the files: " + error.message);
     }
-    return plan.map((p) => p.ok ? `${p.path}: asked for - the file server brings it into this chat as a message from G, usually within 2-3 minutes.` : `${p.path}: NOT asked for - ${p.why}.`).join("\n")
+    return plan.map((p) => p.ok ? `${p.path}: asked for - the file server brings it into this chat as a message from G, usually within a minute (a big file a little longer).` : `${p.path}: NOT asked for - ${p.why}.`).join("\n")
       + (go.length ? "\nEnd your turn now and say what you've asked for; you'll carry on when it arrives." : "");
   }
   if (name === "check_files_on_g") {
