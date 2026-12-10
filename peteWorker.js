@@ -18,6 +18,7 @@ import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { panelTargets } from "./panelWorker.js";
 import { jobJson, stockApp } from "./panelRun.js";
 import { runFolderTool, FOLDER_TOOL_NAMES } from "./peteFolder.js";
+import { claimFacadeRun, processFacadeRun, facadeLease } from "./facadeWorker.js";
 import { peteSystem, userTurn, withUserTurn, peteRequest, replyOf, noteOf, turnFileIds, chatFilePath, PETE_MAX_CALLS, PETE_LEASE_MS } from "./peteTurn.js";
 
 const BUCKET = "panel-drafting";
@@ -257,5 +258,22 @@ export function startPeteWorker({ log = console, everyMs = 4000, max = Number(pr
   timer.unref && timer.unref();
   setTimeout(tick, 3000).unref();
   log.log(`[pete] worker ${WORKER_ID} on - ${targets.map((x) => x.name).join(" + ") || "no database"} - up to ${max} turns at once`);
-  return { tick };
+  // THE SECOND KIND OF WORK (11 Dec 2026): façade model runs (facadeWorker.js) - the same claim/lease pattern, its own
+  // slots (FACADE_CONCURRENCY, default 1: a run is long and mostly waiting on Anthropic). FACADE_WORKER=off stops it.
+  const facadeTick = startFacadeKind({ targets, anthropic, log });
+  return { tick, facadeTick };
+}
+
+export function startFacadeKind({ targets, anthropic, log = console, everyMs = 15000, max = Number(process.env.FACADE_CONCURRENCY) || 1 }) {
+  if (process.env.FACADE_WORKER === "off") { log.log("[facade] off (FACADE_WORKER=off)"); return null; }
+  const runOne = async (t, run) => {
+    if (!anthropic) { await t.db.rpc("facade_worker_save", { p_run: run.id, p_set: { error: "ANTHROPIC_API_KEY is not set on the worker" }, p_status: "failed" }); return; }
+    await withLeaseHeartbeat(() => facadeLease.renew(t, run.id), () => processFacadeRun(t, run, anthropic, { log, plainError }), undefined, log);
+  };
+  const tick = makePeteTick({ targets, claim: (t) => claimFacadeRun(t, WORKER_ID), runOne, max, log });
+  const timer = setInterval(tick, everyMs);
+  timer.unref && timer.unref();
+  setTimeout(tick, 5000).unref();
+  log.log(`[facade] runs on the same worker - up to ${max} at once${process.env.FACADE_SKILL_ID ? "" : " (FACADE_SKILL_ID not set: runs will fail until the skill is uploaded)"}`);
+  return tick;
 }

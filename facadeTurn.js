@@ -1,0 +1,181 @@
+// THE FAÇADE MODEL AGENT — the pure half (no network). Jed 11 Dec 2026, phase 1 part 2 of the 3D façade models plan
+// (claude.ai/artifact/RHid2Qf2VvjjPF9Nt3Rdg4): Nathan's facade-3d-model skill (Claude Desktop) run by the Pete worker as
+// its second kind of work. A super admin gives it a tender's files on the hub project's "3D model" section; Claude,
+// with the skill and code execution, makes model.json + spec.json; the worker (facadeWorker.js) checks them and saves
+// them as a facade_models row - the same files the app's viewer (alclad-budget1 src/facade/) draws.
+//
+// What differs from Desktop, and is said in the system prompt: no browser and no artifact page (the app has the viewer),
+// the library is read live with a tool (not copied through Settings), Claude LOOKS at sheets through a tool (the
+// container has no PyMuPDF and Claude can't see pictures its code makes), and nobody answers questions mid-run.
+import { PANEL_BETAS, CODE_TOOL, outputGroups } from "./panelRun.js";
+
+export const FACADE_MODEL = () => process.env.FACADE_MODEL || "claude-opus-5-5";
+export const FACADE_EFFORT = () => process.env.FACADE_EFFORT || "high";
+export const FACADE_MAX_CALLS = 150;         // rounds in one run before it is called stuck
+export const FACADE_LEASE_MS = 10 * 60 * 1000;
+export const FACADE_MAX_FIXES = 3;           // times it is sent back to fix files the app refuses
+
+export const LOOK_TOOL = {
+  name: "look_at_sheet",
+  description: "LOOK at a page of one of the tender PDFs (or one of the photos), the way you would open it on screen. Returns the page as a document you can see and read. To zoom, give region = [left, top, right, bottom] as fractions 0-1 of the sheet AS SHOWN (rotation applied), measured from its top-left: [0.5, 0.2, 0.8, 0.5] is the middle-right part. A zoom is the vector drawing cut to that region, so small text and dimension strings become readable - zoom in on a view rather than squinting at the whole sheet. The answer also gives the sheet's paper size and the region's size on paper in mm, so a stated scale (1:100, 1:500) turns paper mm into real mm.",
+  input_schema: {
+    type: "object",
+    properties: {
+      file: { type: "string", description: "The file's name as the file list gives it." },
+      page: { type: "integer", description: "Page number, 1 = the first page. Photos have one page." },
+      region: { type: "array", items: { type: "number" }, description: "Optional zoom: [left, top, right, bottom], fractions of the sheet as shown, from its top-left." },
+    },
+    required: ["file", "page"],
+  },
+};
+
+export const LIBRARY_TOOL = {
+  name: "read_product_library",
+  description: "Read alclad.app's product library LIVE (Company Settings and the Window Material Takeoff settings): glass types with supplier, category and $/m2; cladding types (class, thickness, supplier, rate); colours; frame series; door frames; materials; fin make-ups; window and assembly suites. This is what 'our options' come from in Specified vs ours - never invent an option that isn't here (an option you'd suggest that isn't in the library is a gap, said so). section narrows it; 'all' gives everything.",
+  input_schema: {
+    type: "object",
+    properties: { section: { type: "string", enum: ["all", "glass", "cladding", "colours", "frames", "suites", "other"] } },
+    required: ["section"],
+  },
+};
+
+export const FACADE_TOOLS = [CODE_TOOL, LOOK_TOOL, LIBRARY_TOOL];
+
+export function facadeSystem({ project, run, today = "" } = {}) {
+  return [
+    "You are Alclad's façade model agent. You build a 3D TENDER SCOPE MODEL of a building's façade from its tender documents, with the facade-3d-model skill - Nathan's skill, the one he uses in Claude Desktop. Read SKILL.md and follow ROUTE B (references/tender-route.md) exactly, with the differences below. Route A (shop drawings) is not for this.",
+    `The job: ${project ? `"${project.name}"` : "(not named)"} in alclad.app.${today ? ` Today is ${today}.` : ""}`,
+    "",
+    "WHAT'S DIFFERENT IN THE APP (these override the skill where they disagree):",
+    "1. NO PAGE TO PUBLISH. The app has its own 3D viewer. Your deliverable is TWO FILES - model.json and spec.json - saved to $OUTPUT_DIR. Don't fill tender-template.html and don't publish anything. Use it only to see what SPEC / LIB / LIBCAT / FIN / VIEWS meant: in the app they all go into spec.json.",
+    "2. Build both files with facade_app.py (uploaded into your container beside the tender files, with app-format.md describing the two files - read both first). It makes the element and mesh records, and write_model / write_spec run the app's own checks: if they raise, fix what they list. Files that fail the app's checks are refused and you'll be sent back to fix them.",
+    "3. LOOKING AT SHEETS: use look_at_sheet - whole pages to find your way, then ZOOM into views, dimension strings, schedules and title blocks. You can't see pictures your code makes. Your code CAN read the PDFs' words and vectors with pdfplumber / pypdf (installed; PyMuPDF and ifcopenshell are NOT, and there's no internet for pip) - use that to calibrate scale from grid bubbles and level lines and to read polygon coordinates, as the skill's pdf_* scripts do (port their method to pdfplumber; don't try to run them).",
+    "4. THE LIBRARY: read_product_library gives the live library - don't snapshot Settings through a browser. spec.snapshot = \"alclad.app library, read live <date>\".",
+    "5. NOBODY ANSWERS MID-RUN. In Desktop the skill asks Nathan a few questions first; here nobody is there. Make the call an experienced estimator would, say which in the subtitle or the element note, and put what must be confirmed in spec.queries (and the element's flag). Never stop to ask.",
+    "6. AN IFC IN THE FILES: the app can't open IFC files yet (that's the next phase). If there is one, say so in the first query and build from the 2D sheets.",
+    "7. Every element has a ref (the sheet and view it came from) and says 'scaled' when it is scaled not dimensioned. Where two sheets disagree, show both in the note and flag it - don't silently pick one.",
+    "",
+    "THE FILES: the tender files are uploaded into your container under their own names; the first message lists them with page counts and sheet sizes. Find the newest issue first - folders often hold several issues and other trades' documents (civil, structural, hydraulic) you only need for context.",
+    "",
+    "SAVING: copy model.json and spec.json into $OUTPUT_DIR in the same code-execution command that writes them (write_model / write_spec write there by default). Save nothing else to $OUTPUT_DIR.",
+    "WHEN YOU'RE DONE: your last message is the skill's reconciliation note for a tender model - plain text, one line each, only what changes pricing (m2 by package and counts, schedule vs drawn, sheet conflicts, spec conflicts, items outside the RFT, what was scaled). No headings, no narrative.",
+    run && run.note ? `\nFROM THE PERSON WHO STARTED THIS RUN: ${run.note}` : "",
+  ].join("\n");
+}
+
+const kb = (n) => (n == null ? "?" : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+/* The first message: the files (name, size, pages and sheet sizes for a PDF), each uploaded into the container, plus
+   the app's own two helper files. files: [{name, bytes, mime, pages?: [{w_mm,h_mm,rot}], file_id}] */
+export function firstTurn(files, helperIds = []) {
+  const blocks = [];
+  for (const id of helperIds) blocks.push({ type: "container_upload", file_id: id });
+  for (const f of files) if (f.file_id) blocks.push({ type: "container_upload", file_id: f.file_id });
+  const sizes = (pages) => {
+    const c = new Map();
+    for (const p of pages || []) { const k = `${p.w_mm}x${p.h_mm}`; c.set(k, (c.get(k) || 0) + 1); }
+    return [...c].map(([k, n]) => (c.size > 1 ? `${n} at ${k} mm` : `${k} mm`)).join(", ");
+  };
+  const lines = files.map((f) => `- ${f.name} | ${kb(f.bytes)}${f.pages ? ` | ${f.pages.length} page${f.pages.length === 1 ? "" : "s"}, ${sizes(f.pages)}` : ""}${f.skipped ? ` | NOT uploaded: ${f.skipped}` : ""}`);
+  blocks.push({ type: "text", text: `Build the façade scope model from these tender files (${files.length}):\n${lines.join("\n")}\n\nfacade_app.py and app-format.md are in your container too.` });
+  return [{ role: "user", content: blocks }];
+}
+
+export function facadeRequest({ messages, containerId, skillId, system, model = FACADE_MODEL(), effort = FACADE_EFFORT() }) {
+  return {
+    model, max_tokens: 64000, betas: PANEL_BETAS, system,
+    thinking: { type: "adaptive" },
+    output_config: { effort },
+    cache_control: { type: "ephemeral" },        // the run re-sends a long history every round - read it from cache
+    container: { ...(containerId ? { id: containerId } : {}), skills: [{ type: "custom", skill_id: skillId, version: "latest" }] },
+    tools: FACADE_TOOLS,
+    messages,
+  };
+}
+
+// the library, trimmed to what a spec match needs (no ids, no internal settings)
+export function libraryText(org = {}, wto = {}, section = "all", asOf = "") {
+  const pick = (list, keys) => (Array.isArray(list) ? list : []).map((x) => Object.fromEntries(keys.filter((k) => x[k] !== undefined && x[k] !== "" && x[k] !== null).map((k) => [k, x[k]])));
+  const parts = {
+    glass: { glass_types: pick(org.glass, ["name", "code", "category", "supplier", "rate"]), glass_categories: pick(org.glassCategories, ["name"]) },
+    cladding: { cladding_types: pick(org.cladding, ["name", "cls", "thk", "supplier", "rate", "code"]), infill_materials: pick(org.materials, ["name"]) },
+    colours: { colours: pick(org.colours, ["name", "code", "hex", "brand", "range", "finish"]) },
+    frames: { frame_series: pick(org.frameSeries, ["name", "supplier"]), door_frames: pick(org.doorFrames, ["name", "supplier"]) },
+    suites: { window_suites: pick(wto.suites, ["name", "sup"]), assembly_suites: pick(wto.assemblySuites, ["name", "cls", "kind", "sup"]), fin_assemblies: pick(wto.finAssemblies, ["name", "sup"]) },
+    other: { fin_makeups: pick(org.finMakeups, ["name"]), suppliers: pick(org.suppliers, ["name"]) },
+  };
+  const want = section === "all" || !parts[section] ? parts : { [section]: parts[section] };
+  const body = Object.assign({}, ...Object.values(want));
+  return `alclad.app product library, read live${asOf ? ` ${asOf}` : ""}. Rates are $ per m2 (glass, cladding) where given.\n` + JSON.stringify(body);
+}
+
+/* THE APP'S CHECKS on the two files - the same rules as alclad-budget1 src/facade/facadeModel.js parseModel / parseSpec
+   (keep them in step), plus that every element has geometry and every code is in the spec. Returns { els, meshes,
+   spec, problems: [...] }. */
+export function checkFiles(modelText, specText) {
+  const problems = [];
+  let rec = null, spec = null;
+  try { rec = JSON.parse(modelText); } catch (e) { problems.push("model.json is not valid JSON: " + e.message); }
+  try { spec = JSON.parse(specText); } catch (e) { problems.push("spec.json is not valid JSON: " + e.message); }
+  if (rec && !Array.isArray(rec)) { problems.push("model.json must be an array of records"); rec = null; }
+  if (spec && (typeof spec !== "object" || Array.isArray(spec))) { problems.push("spec.json must be an object"); spec = null; }
+  const els = [], meshes = [];
+  for (const r of rec || []) {
+    if (!r || typeof r !== "object") continue;
+    if (r.k === "el") { if (!r.id || !r.kind) problems.push("an element record needs id and kind"); else els.push(r); }
+    else if (r.k === "m") {
+      if (!Array.isArray(r.v) || !Array.isArray(r.f) || r.v.length % 3 || r.f.length % 3) problems.push(`a mesh of ${r.el || "context"} needs v and f in threes`);
+      else meshes.push(r);
+    }
+  }
+  const ids = new Set(els.map((e) => e.id));
+  if (rec && ids.size !== els.length) problems.push("two elements share an id");
+  if (rec && !els.length) problems.push("model.json has no elements");
+  const orphans = meshes.filter((m) => m.el && !ids.has(m.el)).length;
+  if (orphans) problems.push(`${orphans} mesh record(s) belong to elements that don't exist`);
+  const withGeo = new Set(meshes.map((m) => m.el).filter(Boolean));
+  const bare = els.filter((e) => !withGeo.has(e.id)).map((e) => e.id);
+  if (bare.length) problems.push(`no geometry for: ${bare.slice(0, 20).join(", ")}${bare.length > 20 ? "…" : ""}`);
+  if (spec) {
+    for (const k of ["title", "kinds", "cats", "spec"]) if (!spec[k] || (typeof spec[k] === "object" && !Object.keys(spec[k]).length)) problems.push(`spec.${k} is missing`);
+    const kinds = spec.kinds || {}, cats = spec.cats || {}, codes = spec.spec || {};
+    const badKind = [...new Set(els.map((e) => e.kind).filter((k) => !kinds[k]))];
+    if (badKind.length) problems.push(`kinds not in spec.kinds: ${badKind.join(", ")}`);
+    const badCode = [...new Set(els.flatMap((e) => (Array.isArray(e.codes) ? e.codes : [])).filter((c) => !codes[c]))];
+    if (badCode.length) problems.push(`codes not in spec.spec: ${badCode.join(", ")}`);
+    const badCat = [...new Set(meshes.map((m) => m.cat).filter((c) => !cats[c]))];
+    if (badCat.length) problems.push(`mesh categories not in spec.cats: ${badCat.join(", ")}`);
+  }
+  return { els, meshes, spec, problems };
+}
+
+// the files saved this run, newest last: Files API ids
+export const runFileIds = (messages) => [...new Set(outputGroups(messages).flat())];
+
+// its closing words: the text of the last assistant message that has any
+export function closingText(messages) {
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role !== "assistant" || !Array.isArray(m.content)) continue;
+    const t = m.content.filter((b) => b && b.type === "text").map((b) => b.text).join("\n").trim();
+    if (t) return t;
+  }
+  return "";
+}
+
+// what it is doing now, for the app's status line
+export function progressOf(content) {
+  for (const b of [...(content || [])].reverse()) {
+    if (!b) continue;
+    if (b.type === "tool_use" && b.name === "look_at_sheet") return `Looking at ${String((b.input && b.input.file) || "a sheet").slice(0, 120)}, page ${(b.input && b.input.page) || 1}${b.input && b.input.region ? " (zoomed)" : ""}`;
+    if (b.type === "tool_use" && b.name === "read_product_library") return "Reading the product library";
+    if (b.type === "server_tool_use") {
+      const cmd = String((b.input && (b.input.command || b.input.code || b.input.path)) || "");
+      if (/write_model|write_spec|OUTPUT_DIR/.test(cmd)) return "Writing model.json and spec.json";
+      if (/SKILL\.md|tender-route|references/.test(cmd)) return "Reading the skill";
+      if (/pdfplumber|pypdf/.test(cmd)) return "Reading the drawings' text and lines";
+      return "Working on it";
+    }
+  }
+  return "Thinking";
+}

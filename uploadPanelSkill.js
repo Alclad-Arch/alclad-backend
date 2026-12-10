@@ -29,6 +29,15 @@ export function skillFiles(dir) {
   return out;
 }
 
+/* The same script uploads Nathan's facade-3d-model skill (11 Dec 2026, the façade model agent): the display name and
+   the Render variable come from the skill's own SKILL.md name. */
+export function skillName(md) {
+  const m = /^---[\s\S]*?^name:\s*["']?([^"'\n]+?)["']?\s*$/m.exec(String(md || ""));
+  return m ? m[1].trim() : "";
+}
+export const displayName = (name) => (/facade/i.test(name) ? "Alclad facade 3D model" : "Alclad panel drafting");
+export const envFor = (name) => (/facade/i.test(name) ? "FACADE_SKILL_ID" : "PANEL_SKILL_ID");
+
 async function main() {
   const [dir, skillId] = process.argv.slice(2);
   if (!dir) { console.error("Usage: node uploadPanelSkill.js <alclad-panel-drafting folder> [skill_id]"); process.exit(2); }
@@ -45,9 +54,10 @@ async function main() {
     console.log(`New version of ${skillId}: ${v.version || v.id || JSON.stringify(v)}`);
     console.log("The worker uses version \"latest\", so it picks this up on its next run.");
   } else {
-    const s = await client.skills.create({ files: uploads, display_name: "Alclad panel drafting" });
-    console.log(`Skill created: ${s.id}`);
-    console.log(`Now set PANEL_SKILL_ID=${s.id} on Render (alclad-backend → Environment).`);
+    const name = skillName(fs.readFileSync(files.find((f) => /^[^/]+\/SKILL\.md$/.test(f.name)).full, "utf8"));
+    const s = await client.skills.create({ files: uploads, display_name: displayName(name) });
+    console.log(`Skill created: ${s.id} (${displayName(name)})`);
+    console.log(`Now set ${envFor(name)}=${s.id} on Render (alclad-backend → Environment).`);
   }
 }
 
