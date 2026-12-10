@@ -18,7 +18,7 @@ import { fileURLToPath } from "url";
 import path from "path";
 import { toFile } from "@anthropic-ai/sdk";
 import { pdfInfo, sheetPage } from "./facadeSheet.js";
-import { facadeSystem, firstTurn, facadeRequest, libraryText, checkFiles, runFileIds, closingText, progressOf, FACADE_MAX_CALLS, FACADE_MAX_FIXES, FACADE_LEASE_MS } from "./facadeTurn.js";
+import { facadeSystem, firstTurn, facadeRequest, libraryText, checkFiles, runFileIds, closingText, progressOf, FACADE_MAX_CALLS, FACADE_MAX_FIXES, FACADE_LEASE_MS, OPEN_MAX } from "./facadeTurn.js";
 
 export const BUCKET = "facade-models";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -135,8 +135,11 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
       if (containerId && !restarted && /container/i.test(String(e && e.message))) {
         log.log(`[facade] ${t.name} run ${run.id}: container gone - starting a new one`);
         restarted = true; containerId = null;
-        const ids = [...(uploads.__helpers || []), ...Object.values(uploads).filter((u) => u && u.file_id).map((u) => u.file_id)];
-        const note = { type: "text", text: "(The code container was restarted - your working files are gone; the tender files, facade_app.py and app-format.md are uploaded again.)" };
+        // the helpers and the files it had opened, put back - at most 14 (the API takes 16 new files a request)
+        const opened = uploads.__opened || [];
+        const ids = [...(uploads.__helpers || []), ...opened.slice(0, 14 - (uploads.__helpers || []).length)];
+        const lost = opened.length - (ids.length - (uploads.__helpers || []).length);
+        const note = { type: "text", text: `(The code container was restarted - your working files are gone. facade_app.py and app-format.md are back${opened.length ? `, with ${opened.length - lost} of the tender files you had opened` : ""}${lost > 0 ? `; open the other ${lost} again with open_in_container if you still need them` : ""}.)` };
         const last = api[api.length - 1];
         if (last && last.role === "user") api = [...api.slice(0, -1), { ...last, content: [...last.content, ...ids.map((id) => ({ type: "container_upload", file_id: id })), note] }];
         else api = [...api, { role: "user", content: [...ids.map((id) => ({ type: "container_upload", file_id: id })), note] }];
@@ -151,12 +154,19 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
 
     const uses = (res.content || []).filter((b) => b && b.type === "tool_use");
     if (uses.length) {
-      const results = [];
+      const results = [], adds = [];
       for (const u of uses) {
-        try { results.push({ type: "tool_result", tool_use_id: u.id, content: await runTool(u, { db, anthropic, inputs, uploads, download }) }); }
-        catch (e) { results.push({ type: "tool_result", tool_use_id: u.id, content: "Couldn't do that: " + String((e && e.message) || e).slice(0, 300), is_error: true }); }
+        try {
+          if (u.name === "open_in_container") {
+            const r = openFiles(u.input || {}, { inputs, uploads, room: 14 - adds.length });
+            adds.push(...r.ids);
+            results.push({ type: "tool_result", tool_use_id: u.id, content: r.text });
+          } else results.push({ type: "tool_result", tool_use_id: u.id, content: await runTool(u, { db, anthropic, inputs, uploads, download }) });
+        } catch (e) { results.push({ type: "tool_result", tool_use_id: u.id, content: "Couldn't do that: " + String((e && e.message) || e).slice(0, 300), is_error: true }); }
       }
-      api = [...api, { role: "user", content: results }];
+      // the files it asked to open go into the container with this message (tool results first, as the API wants)
+      if (adds.length) uploads.__opened = [...new Set([...(uploads.__opened || []), ...adds])];
+      api = [...api, { role: "user", content: [...results, ...adds.map((id) => ({ type: "container_upload", file_id: id }))] }];
     }
     stillOn(await save(db, run.id, { api_messages: api, container_id: containerId, usage, uploads, progress: progressOf(res.content) }));
     if (res.stop_reason === "pause_turn" || res.stop_reason === "max_tokens" || uses.length) {
@@ -205,6 +215,25 @@ async function savedFiles(anthropic, api) {
     if (out.model && out.spec) break;
   }
   return out;
+}
+
+/* open_in_container: which of the asked-for files go into the container now. room = how many more this request can
+   take; a file already opened stays (it's still there), one not found or not uploaded is said so. */
+export function openFiles(input, { inputs, uploads, room = 14 }) {
+  const want = (Array.isArray(input.files) ? input.files : [input.files]).filter(Boolean);
+  const opened = new Set(uploads.__opened || []);
+  const ids = [], lines = [];
+  for (const name of want) {
+    const f = findInput(inputs, uploads, name);
+    const u = f && uploads[f.path];
+    if (!f || !u) { lines.push(`${name}: no such file - use a name exactly as the file list gives it.`); continue; }
+    if (!u.file_id) { lines.push(`${u.name}: not available (${u.skipped || "not uploaded"}).`); continue; }
+    if (opened.has(u.file_id) || ids.includes(u.file_id)) { lines.push(`${u.name}: already in your container.`); continue; }
+    if (ids.length >= Math.min(room, OPEN_MAX)) { lines.push(`${u.name}: NOT opened - ${OPEN_MAX} files per call; ask again for it.`); continue; }
+    ids.push(u.file_id);
+    lines.push(`${u.name}: opened - in your container from your next command.`);
+  }
+  return { ids, text: lines.join("\n") || "No files named." };
 }
 
 async function runTool(u, { db, anthropic, inputs, uploads, download }) {

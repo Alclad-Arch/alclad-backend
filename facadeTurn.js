@@ -39,7 +39,18 @@ export const LIBRARY_TOOL = {
   },
 };
 
-export const FACADE_TOOLS = [CODE_TOOL, LOOK_TOOL, LIBRARY_TOOL];
+/* THE CONTAINER TAKES AT MOST 16 NEW FILES PER REQUEST (the API: "Cannot add more than 16 files to a session at once" -
+   the first 7874 run, 11 Dec 2026, put all 77 tender files in the first message). Claude LOOKS at sheets through
+   look_at_sheet, which needs nothing in the container; a file goes into the container only when Claude asks, to run
+   code over it, at most OPEN_MAX per call. */
+export const OPEN_MAX = 12;
+export const OPEN_TOOL = {
+  name: "open_in_container",
+  description: `Put tender files into your code container so your code can read them (pdfplumber / pypdf words and vectors, openpyxl, python-docx). The files are NOT in the container until you do this - looking at a sheet doesn't need it (use look_at_sheet). Up to ${OPEN_MAX} files per call; they are there from your next code command on, under the names the file list gives.`,
+  input_schema: { type: "object", properties: { files: { type: "array", items: { type: "string" }, description: "File names as the file list gives them." } }, required: ["files"] },
+};
+
+export const FACADE_TOOLS = [CODE_TOOL, LOOK_TOOL, OPEN_TOOL, LIBRARY_TOOL];
 
 export function facadeSystem({ project, run, today = "" } = {}) {
   return [
@@ -55,7 +66,7 @@ export function facadeSystem({ project, run, today = "" } = {}) {
     "6. AN IFC IN THE FILES: the app can't open IFC files yet (that's the next phase). If there is one, say so in the first query and build from the 2D sheets.",
     "7. Every element has a ref (the sheet and view it came from) and says 'scaled' when it is scaled not dimensioned. Where two sheets disagree, show both in the note and flag it - don't silently pick one.",
     "",
-    "THE FILES: the tender files are uploaded into your container under their own names; the first message lists them with page counts and sheet sizes. Find the newest issue first - folders often hold several issues and other trades' documents (civil, structural, hydraulic) you only need for context.",
+    `THE FILES: the first message lists the tender files with page counts and sheet sizes. Look at them with look_at_sheet; put a file in your code container with open_in_container only when your code needs to read it (at most ${OPEN_MAX} per call). Find the newest issue first - folders often hold several issues and other trades' documents (civil, structural, hydraulic) you only need for context.`,
     "",
     "SAVING: copy model.json and spec.json into $OUTPUT_DIR in the same code-execution command that writes them (write_model / write_spec write there by default). Save nothing else to $OUTPUT_DIR.",
     "WHEN YOU'RE DONE: your last message is the skill's reconciliation note for a tender model - plain text, one line each, only what changes pricing (m2 by package and counts, schedule vs drawn, sheet conflicts, spec conflicts, items outside the RFT, what was scaled). No headings, no narrative.",
@@ -70,14 +81,13 @@ const kb = (n) => (n == null ? "?" : n >= 1048576 ? `${(n / 1048576).toFixed(1)}
 export function firstTurn(files, helperIds = []) {
   const blocks = [];
   for (const id of helperIds) blocks.push({ type: "container_upload", file_id: id });
-  for (const f of files) if (f.file_id) blocks.push({ type: "container_upload", file_id: f.file_id });
   const sizes = (pages) => {
     const c = new Map();
     for (const p of pages || []) { const k = `${p.w_mm}x${p.h_mm}`; c.set(k, (c.get(k) || 0) + 1); }
     return [...c].map(([k, n]) => (c.size > 1 ? `${n} at ${k} mm` : `${k} mm`)).join(", ");
   };
   const lines = files.map((f) => `- ${f.name} | ${kb(f.bytes)}${f.pages ? ` | ${f.pages.length} page${f.pages.length === 1 ? "" : "s"}, ${sizes(f.pages)}` : ""}${f.skipped ? ` | NOT uploaded: ${f.skipped}` : ""}`);
-  blocks.push({ type: "text", text: `Build the façade scope model from these tender files (${files.length}):\n${lines.join("\n")}\n\nfacade_app.py and app-format.md are in your container too.` });
+  blocks.push({ type: "text", text: `Build the façade scope model from these tender files (${files.length}):\n${lines.join("\n")}\n\nfacade_app.py and app-format.md are in your container. The tender files are NOT in it yet: look at them with look_at_sheet, and use open_in_container (up to ${OPEN_MAX} at a time) for the ones you want your code to read.` });
   return [{ role: "user", content: blocks }];
 }
 
@@ -169,6 +179,7 @@ export function progressOf(content) {
     if (!b) continue;
     if (b.type === "tool_use" && b.name === "look_at_sheet") return `Looking at ${String((b.input && b.input.file) || "a sheet").slice(0, 120)}, page ${(b.input && b.input.page) || 1}${b.input && b.input.region ? " (zoomed)" : ""}`;
     if (b.type === "tool_use" && b.name === "read_product_library") return "Reading the product library";
+    if (b.type === "tool_use" && b.name === "open_in_container") return `Opening ${((b.input && b.input.files) || []).length} file(s) for its scripts`;
     if (b.type === "server_tool_use") {
       const cmd = String((b.input && (b.input.command || b.input.code || b.input.path)) || "");
       if (/write_model|write_spec|OUTPUT_DIR/.test(cmd)) return "Writing model.json and spec.json";

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PDFDocument, degrees } from "pdf-lib";
-import { runFacade, processFacadeRun, containerName, findInput, claimFacadeRun } from "./facadeWorker.js";
+import { runFacade, processFacadeRun, containerName, findInput, claimFacadeRun, openFiles } from "./facadeWorker.js";
 import { firstTurn, facadeSystem, facadeRequest, libraryText, checkFiles, progressOf, FACADE_TOOLS } from "./facadeTurn.js";
 import { regionBox, sheetPage, pdfInfo } from "./facadeSheet.js";
 
@@ -113,7 +113,7 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   // the first call: every tender file + the two helpers in the container, the file list with pages and sheet sizes
   const first = claude.calls[0];
   const blocks = first.messages[0].content;
-  assert.equal(blocks.filter((b) => b.type === "container_upload").length, 4, "2 helpers + 2 tender files");
+  assert.equal(blocks.filter((b) => b.type === "container_upload").length, 2, "only the 2 helpers - tender files go in when Claude opens them (the API takes 16 new files a request)");
   const list = blocks.find((b) => b.type === "text").text;
   assert.match(list, /1\. Tender Docs__Rev 4__7874_rev4\.pdf \| 2 KB \| 2 pages, 420x297 mm/);
   assert.ok(claude.uploads.includes("facade_app.py") && claude.uploads.includes("app-format.md"));
@@ -122,7 +122,7 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   assert.equal(first.output_config.effort, "high");
   assert.match(first.system, /ROUTE B/);
   assert.match(first.system, /Rev 4 is the newest set/, "the person's brief is in the system prompt");
-  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "look_at_sheet", "read_product_library"]);
+  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "look_at_sheet", "open_in_container", "read_product_library"]);
 
   // the tool answers: the page as a Files API document (zoomed), the library text, the photo
   const results = claude.calls[1].messages[2].content;
@@ -200,6 +200,36 @@ test("a run picked up again after its worker died carries on from the saved conv
   assert.equal(claude.uploads.length, 0);
   assert.equal(claude.calls[0].container.id, "cont_9");
   assert.equal(db.T.facade_runs[0].status, "done");
+});
+
+test("⚠ never more than 16 new files in one message (7874, 11 Dec: 77 at once was refused): open_in_container takes 12 a call", async () => {
+  const s = await seed();
+  const many = Array.from({ length: 77 }, (_, i) => ({ path: `pmp_7874/runs/${RUN}/in/${i}.pdf`, name: `Tender/${i} sheet.pdf`, bytes: 10, mime: "application/pdf" }));
+  s.tables.facade_runs[0].inputs = many;
+  for (const f of many) s.storage[f.path] = Buffer.from("%PDF-1.4 not really");
+  const db = fakeDb(s);
+  const turns = [
+    { stop_reason: "tool_use", content: [{ type: "tool_use", id: "o1", name: "open_in_container", input: { files: many.slice(0, 20).map((f) => containerName(f.name)) } }], usage: {} },
+    { stop_reason: "tool_use", content: [{ type: "tool_use", id: "o2", name: "open_in_container", input: { files: [containerName(many[0].name), containerName(many[15].name), "nope.pdf"] } }], usage: {} },
+    { stop_reason: "end_turn", content: [saved(["g1", "g2"]), { type: "text", text: "ok" }], usage: {} },
+  ];
+  const claude = fakeClaude(turns, { out: { g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC } } });
+  await runFacade({ name: "dev", db }, db.T.facade_runs[0], claude, { log: quiet });
+  for (const c of claude.calls) {
+    const last = c.messages[c.messages.length - 1];
+    assert.ok(last.content.filter((b) => b.type === "container_upload").length <= 16, "a request adds at most 16 files");
+  }
+  const after1 = claude.calls[1].messages[2].content;
+  assert.equal(after1.filter((b) => b.type === "container_upload").length, 12);
+  assert.equal(after1[0].type, "tool_result", "tool results come first");
+  assert.match(after1[0].content, /Tender__12 sheet\.pdf: NOT opened - 12 files per call/);
+  const after2 = claude.calls[2].messages[4].content;
+  assert.match(after2[0].content, /Tender__0 sheet\.pdf: already in your container/);
+  assert.match(after2[0].content, /Tender__15 sheet\.pdf: opened/);
+  assert.match(after2[0].content, /nope\.pdf: no such file/);
+  assert.equal(after2.filter((b) => b.type === "container_upload").length, 1);
+  assert.equal(db.T.facade_runs[0].uploads.__opened.length, 13);
+  assert.deepEqual(openFiles({ files: ["x"] }, { inputs: [], uploads: {} }).ids, []);
 });
 
 test("names, finding a file, regions on rotated sheets, the claim, progress", async () => {
