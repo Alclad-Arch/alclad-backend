@@ -123,7 +123,7 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
   }
 
   const system = facadeSystem({ project, run, today: today || new Date().toLocaleDateString("en-AU", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Australia/Melbourne" }) });
-  let fixes = 0;
+  let fixes = 0, hung = 0;
   let restarted = false;
   for (let i = 0; ; i++) {
     if (i >= FACADE_MAX_CALLS) throw new Error(`Still going after ${FACADE_MAX_CALLS} rounds - stopped so it can be looked at`);
@@ -147,8 +147,22 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
       }
       throw e;
     }
-    api = [...api, { role: "assistant", content: res.content }];
     containerId = (res.container && res.container.id) || containerId;
+    /* A CODE COMMAND LEFT HANGING (7874 retry, 11 Dec 2026): in one step Claude called open_in_container AND started a
+       code command; the API stopped for our tool before running the command, then refused the next request ("tool use
+       ... found without a corresponding bash_code_execution_tool_result"). Editing the reply would break its thinking
+       blocks, so the reply is NOT kept: a system note says to call our tools on their own, and the step is asked
+       again. (pause_turn leaves commands running on purpose - that isn't this.) */
+    if (res.stop_reason === "tool_use" && hangingServerTools(res.content).length) {
+      if (++hung > 3) throw new Error("Claude kept starting code in the same step as a tool call - stopped so it can be looked at");
+      log.log(`[facade] ${t.name} run ${run.id}: a code command was left hanging beside a tool call - asking that step again`);
+      api = [...api, { role: "system", content: "Your last step called one of the app's tools (open_in_container / look_at_sheet / read_product_library) in the SAME step as a code command, so the code command could not run and that step was discarded. Call the app's tools in a step of their own, wait for their answers, then run your code." }];
+      usage = { ...addUsage(usage, res.usage), last_stop: "hung_retry", rounds: (usage.rounds || 0) + 1 };
+      stillOn(await save(db, run.id, { api_messages: api, container_id: containerId, usage, progress: "Asking that step again" }));
+      continue;
+    }
+    hung = 0;
+    api = [...api, { role: "assistant", content: res.content }];
     usage = { ...addUsage(usage, res.usage), last_stop: res.stop_reason || null, rounds: (usage.rounds || 0) + 1 };
     if (res.stop_reason === "refusal") throw new Error("Claude declined to carry on (refusal)");
 
@@ -201,6 +215,12 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
     api = [...api, { role: "user", content: [{ type: "text", text: `alclad.app can't take the model yet:\n- ${problems.slice(0, 40).join("\n- ")}\nFix these, save both files to $OUTPUT_DIR again, then finish with the reconciliation note.` }] }];
     stillOn(await save(db, run.id, { api_messages: api, progress: "Fixing the files the app refused" }));
   }
+}
+
+// server tool calls (code commands) in a reply that never got their result block
+export function hangingServerTools(content) {
+  const done = new Set((content || []).filter((b) => b && /_tool_result$/.test(b.type || "") && b.tool_use_id).map((b) => b.tool_use_id));
+  return (content || []).filter((b) => b && b.type === "server_tool_use" && !done.has(b.id)).map((b) => b.id);
 }
 
 // the newest model.json and spec.json it saved in the run

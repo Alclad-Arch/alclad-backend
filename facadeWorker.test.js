@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PDFDocument, degrees } from "pdf-lib";
-import { runFacade, processFacadeRun, containerName, findInput, claimFacadeRun, openFiles } from "./facadeWorker.js";
+import { runFacade, processFacadeRun, containerName, findInput, claimFacadeRun, openFiles, hangingServerTools } from "./facadeWorker.js";
 import { firstTurn, facadeSystem, facadeRequest, libraryText, checkFiles, progressOf, FACADE_TOOLS } from "./facadeTurn.js";
 import { regionBox, sheetPage, pdfInfo } from "./facadeSheet.js";
 
@@ -230,6 +230,33 @@ test("⚠ never more than 16 new files in one message (7874, 11 Dec: 77 at once 
   assert.equal(after2.filter((b) => b.type === "container_upload").length, 1);
   assert.equal(db.T.facade_runs[0].uploads.__opened.length, 13);
   assert.deepEqual(openFiles({ files: ["x"] }, { inputs: [], uploads: {} }).ids, []);
+});
+
+test("⚠ a code command left hanging beside a tool call (7874 retry, 11 Dec): that reply is not kept, the step is asked again", async () => {
+  const db = fakeDb(await seed());
+  const hungReply = { stop_reason: "tool_use", usage: {}, content: [
+    { type: "thinking", thinking: "", signature: "sig" },
+    { type: "tool_use", id: "o1", name: "open_in_container", input: { files: ["1. Tender Docs__Rev 4__7874_rev4.pdf"] } },
+    { type: "server_tool_use", id: "srvtoolu_hang", name: "bash_code_execution", input: { command: "python read.py" } }] };
+  const turns = [hungReply, { stop_reason: "end_turn", content: [saved(["g1", "g2"]), { type: "text", text: "ok" }], usage: {} }];
+  const claude = fakeClaude(turns, { out: { g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC } } });
+  await runFacade({ name: "dev", db }, db.T.facade_runs[0], claude, { log: quiet });
+  const second = claude.calls[1].messages;
+  assert.equal(second.length, 2, "the first message, then the system note - the hanging reply was never added");
+  assert.equal(second[1].role, "system");
+  assert.match(second[1].content, /in a step of their own/);
+  assert.ok(!JSON.stringify(second).includes("srvtoolu_hang"));
+  assert.equal(db.T.facade_runs[0].status, "done");
+  // which calls are hanging
+  assert.deepEqual(hangingServerTools(hungReply.content), ["srvtoolu_hang"]);
+  assert.deepEqual(hangingServerTools([{ type: "server_tool_use", id: "a" }, { type: "bash_code_execution_tool_result", tool_use_id: "a" }]), []);
+});
+
+test("⚠ a reply that keeps hanging code commands stops the run after 3 tries", async () => {
+  const db = fakeDb(await seed());
+  const hung = { stop_reason: "tool_use", usage: {}, content: [{ type: "tool_use", id: "o1", name: "read_product_library", input: { section: "all" } }, { type: "server_tool_use", id: "s1", name: "bash_code_execution", input: {} }] };
+  const r = await processFacadeRun({ name: "dev", db }, db.T.facade_runs[0], fakeClaude([hung, hung, hung, hung]), { log: quiet });
+  assert.match(r.failed, /kept starting code in the same step/);
 });
 
 test("names, finding a file, regions on rotated sheets, the claim, progress", async () => {
