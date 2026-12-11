@@ -57,8 +57,12 @@ function fakeDb(seed) {
       if (name !== "facade_worker_save") return { data: null, error: { message: "unknown rpc " + name } };
       const r = T.facade_runs.find((x) => x.id === a.p_run);
       saves.push(clone(a));
-      for (const k of ["api_messages", "container_id", "uploads", "usage", "summary", "model_id", "progress"]) if (a.p_set && k in a.p_set) r[k] = clone(a.p_set[k]);
-      if (r.status !== "cancelled") { r.status = a.p_status; if (a.p_status === "failed") r.error = a.p_set.error; }
+      r.messages = [...(r.messages || []), ...clone(a.p_append || [])];
+      for (const k of ["api_messages", "api_upto", "container_id", "uploads", "usage", "summary", "model_id", "progress"]) if (a.p_set && k in a.p_set) r[k] = clone(a.p_set[k]);
+      if (r.status !== "cancelled") {
+        r.status = a.p_status === "done" && r.messages.slice(r.api_upto || 0).some((m) => m.role === "user") ? "queued" : a.p_status;
+        if (a.p_status === "failed") r.error = a.p_set.error;
+      }
       if (seed.cancelAfter && saves.length >= seed.cancelAfter) r.status = "cancelled";
       return { data: clone(r), error: null };
     },
@@ -89,7 +93,8 @@ const seed = async (extra = {}) => ({
     app_state: [{ key: "org_settings", data: { glass: [{ id: "x", name: "6mm SolTech Grey / 12 / 6 Clear", supplier: "Viridian", rate: 145, category: "Double Glazed" }], cladding: [{ id: "c", name: "Mondoclad", cls: "solid", thk: 3, rate: 95 }] } },
       { key: "wto_config", data: { suites: [{ id: "s", sup: "Alspec", name: "150mm FG DG", sill: "HE417" }], costs: { HE417: 9 } } }],
     facade_models: [],
-    facade_runs: [{ id: RUN, pm_project_id: "pmp_7874", title: null, note: "Rev 4 is the newest set", status: "running", created_by: "u-jed", api_messages: [], uploads: {}, usage: {},
+    facade_runs: [{ id: RUN, pm_project_id: "pmp_7874", title: null, note: "Rev 4 is the newest set", status: "running", created_by: "u-jed", api_messages: [], api_upto: 0, uploads: {}, usage: {},
+      messages: [{ role: "user", text: "Rev 4 is the newest set", by: "Jed" }],
       inputs: [{ path: `pmp_7874/runs/${RUN}/in/a.pdf`, name: "1. Tender Docs/Rev 4/7874_rev4.pdf", bytes: 2000, mime: "application/pdf" },
         { path: `pmp_7874/runs/${RUN}/in/b.jpg`, name: "1. Tender Docs/Site Photos/Photo 1.jpg", bytes: 900, mime: "image/jpeg" }] }],
   },
@@ -114,14 +119,15 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   const first = claude.calls[0];
   const blocks = first.messages[0].content;
   assert.equal(blocks.filter((b) => b.type === "container_upload").length, 2, "only the 2 helpers - tender files go in when Claude opens them (the API takes 16 new files a request)");
-  const list = blocks.find((b) => b.type === "text").text;
+  const list = blocks.filter((b) => b.type === "text")[0].text;
   assert.match(list, /1\. Tender Docs__Rev 4__7874_rev4\.pdf \| 2 KB \| 2 pages, 420x297 mm/);
   assert.ok(claude.uploads.includes("facade_app.py") && claude.uploads.includes("app-format.md"));
   assert.equal(first.container.skills[0].skill_id, "skill_facade");
   assert.deepEqual(first.thinking, { type: "adaptive" });
   assert.equal(first.output_config.effort, "high");
   assert.match(first.system, /ROUTE B/);
-  assert.match(first.system, /Rev 4 is the newest set/, "the person's brief is in the system prompt");
+  assert.match(blocks[blocks.length - 1].text, /^\[Jed\] Rev 4 is the newest set/, "the person's brief is their first chat message, with their name");
+  assert.match(first.system, /THIS IS A CONVERSATION/);
   assert.match(first.system, /MODEL EVERYTHING THAT IS DRAWN/, "Jed 11 Dec: internals are modelled too, scope decided on the model");
   assert.match(first.system, /MODEL WHAT IS DRAWN/, "drawn dimensions win over the spec; the spec figure is flagged");
   assert.match(first.system, /ONE PIECE OF SURFACE, ONE ELEMENT/, "no face counted twice");
@@ -152,6 +158,9 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   assert.equal(m.model_path, `pmp_7874/${r.modelId}/model.json`);
   assert.equal(String(db.files.get(m.spec_path)), GOOD_SPEC);
   assert.equal(run.status, "done"); assert.equal(run.model_id, r.modelId); assert.match(run.summary, /36\.6 m2/);
+  assert.equal(run.api_upto, 1, "the brief has been given to Claude");
+  const said = run.messages[run.messages.length - 1];
+  assert.equal(said.role, "agent"); assert.equal(said.model_id, r.modelId); assert.equal(said.version, 1);
   assert.equal(run.usage.rounds, 2);
 });
 
@@ -159,14 +168,14 @@ test("files the app would refuse send Claude back to fix them; nothing is stored
   const db = fakeDb(await seed());
   const badModel = JSON.stringify([{ k: "el", id: "A", kind: "glz", codes: ["GL-09"] }]);
   const turns = [
-    { stop_reason: "end_turn", content: [{ type: "text", text: "Done." }], usage: {} },                     // forgot to save
-    { stop_reason: "end_turn", content: [saved(["b1", "b2"]), { type: "text", text: "Saved." }], usage: {} },  // saved, but bad
+    { stop_reason: "end_turn", content: [saved(["b1"]), { type: "text", text: "Saved." }], usage: {} },        // only model.json
+    { stop_reason: "end_turn", content: [saved(["b1", "b2"]), { type: "text", text: "Saved." }], usage: {} },  // both, but bad
     { stop_reason: "end_turn", content: [saved(["g1", "g2"]), { type: "text", text: "Fixed. 1 element." }], usage: {} },
   ];
   const claude = fakeClaude(turns, { out: { b1: { filename: "model.json", body: badModel }, b2: { filename: "spec.json", body: GOOD_SPEC }, g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC } } });
   const r = await runFacade({ name: "dev", db }, db.T.facade_runs[0], claude, { log: quiet });
   const asks = claude.calls.slice(1).map((c) => c.messages[c.messages.length - 1].content[0].text);
-  assert.match(asks[0], /model\.json and spec\.json not saved/);
+  assert.match(asks[0], /spec\.json not saved this time: save BOTH/);
   assert.match(asks[1], /no geometry for: A/); assert.match(asks[1], /codes not in spec\.spec: GL-09/);
   assert.equal(db.T.facade_models.length, 1); assert.ok(r.modelId);
   assert.equal(db.T.facade_runs[0].summary, "Fixed. 1 element.");
@@ -277,6 +286,44 @@ test("look_at_render hands back the newest saved preview of each name it asks fo
   assert.deepEqual(res.filter((b) => b.type === "image").map((b) => b.source.file_id), ["p_new", "p_other"], "the newest office1-east, and the 3d one");
   assert.match(res.map((b) => b.text || "").join(" "), /north: no saved render of that name yet/);
   assert.equal(db.T.facade_models.length, 1, "previews are not taken for model.json / spec.json");
+});
+
+test("THE CHAT: it asks before guessing - a reply with no model ends the turn, and the person's answer is the next turn", async () => {
+  const db = fakeDb(await seed());
+  const r1 = await runFacade({ name: "dev", db }, db.T.facade_runs[0], fakeClaude([{ stop_reason: "end_turn", content: [{ type: "text", text: "Two questions before I build: is the 4849 schedule still the finishes basis? Are internal doors ours?" }], usage: {} }]), { log: quiet });
+  const run = db.T.facade_runs[0];
+  assert.match(r1.reply, /Two questions/);
+  assert.equal(run.status, "done"); assert.equal(db.T.facade_models.length, 0, "a question saves no model");
+  assert.equal(run.messages[run.messages.length - 1].role, "agent");
+  // Stan answers: the next turn carries on the SAME conversation and container
+  run.messages.push({ role: "user", text: "Yes to both - model the internals too.", by: "Stan" });
+  run.status = "running"; run.container_id = "cont_1";
+  const claude = fakeClaude([{ stop_reason: "end_turn", content: [saved(["g1", "g2", "b1"]), { type: "text", text: "Built. Glazing 565 m2." }], usage: {} }],
+    { out: { g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC }, b1: { filename: "build_model.py", body: "print(1)" } } });
+  const r2 = await runFacade({ name: "dev", db }, clone(run), claude, { log: quiet });
+  const sent = claude.calls[0].messages;
+  assert.equal(sent.length, 3, "first message, its question, then Stan's answer");
+  assert.equal(sent[2].content[0].text, "[Stan] Yes to both - model the internals too.");
+  assert.equal(claude.calls[0].container.id, "cont_1");
+  assert.equal(r2.version, 1); assert.equal(db.T.facade_runs[0].uploads.__build, "b1", "its build script is remembered");
+});
+
+test("THE CHAT: a correction after delivery saves a new VERSION; nothing new to answer = idle", async () => {
+  const s = await seed();
+  Object.assign(s.tables.facade_runs[0], { api_upto: 2, container_id: "cont_1", uploads: { __versions: 1, __helpers: ["h1", "h2"] }, usage: { last_stop: "end_turn" },
+    api_messages: [{ role: "user", content: [{ type: "text", text: "files" }] }, { role: "assistant", content: [{ type: "text", text: "v1 done" }] }],
+    messages: [{ role: "user", text: "Rev 4", by: "Jed" }, { role: "agent", text: "v1 done" }, { role: "user", text: "Screens are 2.45 m high", by: "Nathan" }] });
+  const db = fakeDb(s);
+  const claude = fakeClaude([{ stop_reason: "end_turn", content: [saved(["g1", "g2"]), { type: "text", text: "Screens now 2.45 m: +44 m2." }], usage: {} }],
+    { out: { g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC } } });
+  const r = await runFacade({ name: "dev", db }, db.T.facade_runs[0], claude, { log: quiet });
+  assert.equal(r.version, 2);
+  assert.match(db.T.facade_models[0].title, / · v2$/);
+  assert.equal(claude.uploads.length, 0, "no files uploaded again");
+  assert.equal(db.T.facade_runs[0].api_upto, 3);
+  // nothing new: the worker just marks it done
+  const again = await runFacade({ name: "dev", db }, clone(db.T.facade_runs[0]), fakeClaude([]), { log: quiet });
+  assert.deepEqual(again, { idle: true });
 });
 
 test("names, finding a file, regions on rotated sheets, the claim, progress", async () => {

@@ -47,8 +47,8 @@ export function findInput(inputs, uploads, want) {
   return same.length === 1 ? same[0].f : null;
 }
 
-async function save(db, runId, set = {}, status = "running") {
-  const { data, error } = await db.rpc("facade_worker_save", { p_run: runId, p_set: set, p_status: status, p_lease_seconds: LEASE_S });
+async function save(db, runId, set = {}, status = "running", append = []) {
+  const { data, error } = await db.rpc("facade_worker_save", { p_run: runId, p_set: set, p_status: status, p_lease_seconds: LEASE_S, p_append: append });
   if (error) throw new Error("saving the run: " + error.message);
   return data;
 }
@@ -122,6 +122,23 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
     stillOn(await save(db, run.id, { api_messages: api, uploads, progress: "Reading the skill and the files" }));
   }
 
+  /* THE CHAT (Jed 11 Dec 2026: "chatted with the same way as Nathan chats to Claude Desktop"): people's messages since
+     Claude was last given the chat (messages from api_upto on) go in as one user turn, each with its writer's name.
+     A turn cut off mid-way (the worker died) carries on as it was. */
+  const messages = Array.isArray(run.messages) ? run.messages : [];
+  const upto = messages.length;
+  const fresh = messages.slice(run.api_upto || 0).filter((m) => m && m.role === "user" && String(m.text || "").trim());
+  const last = api[api.length - 1];
+  const midTurn = (last && last.role === "user" && (run.api_upto || 0) > 0) || (last && last.role === "system") || usage.last_stop === "pause_turn";
+  if (fresh.length) {
+    api = withPeople(api, fresh);
+    stillOn(await save(db, run.id, { api_messages: api, api_upto: upto, progress: "Reading your message" }));
+  } else if (!midTurn && (run.api_upto || 0) > 0) {
+    await save(db, run.id, { api_upto: upto }, "done");
+    return { idle: true };
+  }
+  const turnStart = api.length;
+
   const system = facadeSystem({ project, run, today: today || new Date().toLocaleDateString("en-AU", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Australia/Melbourne" }) });
   let fixes = 0, hung = 0;
   let restarted = false;
@@ -137,9 +154,10 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
         restarted = true; containerId = null;
         // the helpers and the files it had opened, put back - at most 14 (the API takes 16 new files a request)
         const opened = uploads.__opened || [];
-        const ids = [...(uploads.__helpers || []), ...opened.slice(0, 14 - (uploads.__helpers || []).length)];
-        const lost = opened.length - (ids.length - (uploads.__helpers || []).length);
-        const note = { type: "text", text: `(The code container was restarted - your working files are gone. facade_app.py and app-format.md are back${opened.length ? `, with ${opened.length - lost} of the tender files you had opened` : ""}${lost > 0 ? `; open the other ${lost} again with open_in_container if you still need them` : ""}.)` };
+        const keep = [...(uploads.__helpers || []), ...(uploads.__build ? [uploads.__build] : [])];
+        const ids = [...keep, ...opened.slice(0, 14 - keep.length)];
+        const lost = opened.length - (ids.length - keep.length);
+        const note = { type: "text", text: `(The code container was restarted - your working files are gone. facade_app.py and app-format.md are back${uploads.__build ? ", and your last saved build_model.py" : ""}${opened.length ? `, with ${opened.length - lost} of the tender files you had opened` : ""}${lost > 0 ? `; open the other ${lost} again with open_in_container if you still need them` : ""}.)` };
         const last = api[api.length - 1];
         if (last && last.role === "user") api = [...api.slice(0, -1), { ...last, content: [...last.content, ...ids.map((id) => ({ type: "container_upload", file_id: id })), note] }];
         else api = [...api, { role: "user", content: [...ids.map((id) => ({ type: "container_upload", file_id: id })), note] }];
@@ -188,33 +206,55 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
       continue;
     }
 
-    // ── it says it's done: are the two files there, and does the app accept them? ──
-    const got = await savedFiles(anthropic, api);
-    let problems;
-    if (!got.model || !got.spec) problems = [`${!got.model ? "model.json" : ""}${!got.model && !got.spec ? " and " : ""}${!got.spec ? "spec.json" : ""} not saved: copy them into $OUTPUT_DIR in the command that writes them (write_model / write_spec do)`];
+    // ── its turn is over: a reply or a question (nothing saved), or a new model version (checked as the app would) ──
+    const turn = api.slice(turnStart);
+    const got = await savedFiles(anthropic, turn);
+    if (got.build) uploads.__build = got.build.id;          // its build script, put back if the container is lost
+    const reply = closingText(turn) || "";
+    let problems = null;
+    if (!got.model && !got.spec) {
+      await save(db, run.id, { api_messages: api, container_id: containerId, usage, uploads, api_upto: upto, summary: reply || null },
+        "done", [{ role: "agent", text: reply || "(no answer - say that again?)", at: new Date().toISOString() }]);
+      return { reply };
+    }
+    if (!got.model || !got.spec) problems = [`${!got.model ? "model.json" : "spec.json"} not saved this time: save BOTH files together to $OUTPUT_DIR (write_model and write_spec)`];
     else {
       const c = checkFiles(got.model.text, got.spec.text);
       problems = c.problems;
       if (!problems.length) {
-        const summary = closingText(api) || `${c.els.length} elements`;
+        const summary = reply || `${c.els.length} elements`;
         const modelId = crypto.randomUUID();
         const base = `${project.id}/${modelId}/`;
         for (const [name, text] of [["model.json", got.model.text], ["spec.json", got.spec.text]]) {
           const up = await db.storage.from(BUCKET).upload(base + name, Buffer.from(text, "utf8"), { contentType: "application/json", upsert: false });
           if (up.error) throw new Error(`storing ${name}: ${up.error.message}`);
         }
-        const title = (run.title || (c.spec && c.spec.title) || "Façade model").slice(0, 200);
+        const version = (uploads.__versions || 0) + 1;
+        uploads.__versions = version;
+        const title = `${(run.title || (c.spec && c.spec.title) || "Façade model").slice(0, 180)}${version > 1 ? ` · v${version}` : ""}`;
         const { error } = await db.from("facade_models").insert({ id: modelId, pm_project_id: project.id, title, source: "agent", model_path: base + "model.json", spec_path: base + "spec.json", element_count: c.els.length, note: summary.slice(0, 4000), created_by: run.created_by || null });
         if (error) throw new Error("recording the model: " + error.message);
-        await save(db, run.id, { api_messages: api, container_id: containerId, usage, uploads, summary, model_id: modelId }, "done");
-        log.log(`[facade] ${t.name} run ${run.id}: model ${modelId} saved (${c.els.length} elements, ${c.meshes.length} parts)`);
-        return { modelId, summary, elements: c.els.length };
+        await save(db, run.id, { api_messages: api, container_id: containerId, usage, uploads, api_upto: upto, summary, model_id: modelId }, "done",
+          [{ role: "agent", text: summary, at: new Date().toISOString(), model_id: modelId, version, elements: c.els.length }]);
+        log.log(`[facade] ${t.name} run ${run.id}: model v${version} ${modelId} saved (${c.els.length} elements, ${c.meshes.length} parts)`);
+        return { modelId, summary, elements: c.els.length, version };
       }
     }
     if (++fixes > FACADE_MAX_FIXES) throw new Error("The files still fail the app's checks: " + problems.slice(0, 6).join("; "));
     api = [...api, { role: "user", content: [{ type: "text", text: `alclad.app can't take the model yet:\n- ${problems.slice(0, 40).join("\n- ")}\nFix these, save both files to $OUTPUT_DIR again, then finish with the reconciliation note.` }] }];
     stillOn(await save(db, run.id, { api_messages: api, progress: "Fixing the files the app refused" }));
   }
+}
+
+// people's new chat messages as Claude's next user turn - into the last user message if it never got an answer
+export function withPeople(api, fresh) {
+  const blocks = fresh.map((m) => ({ type: "text", text: `[${m.by || "someone"}] ${String(m.text || "").trim()}` }));
+  const msgs = [...(api || [])];
+  const last = msgs[msgs.length - 1];
+  if (last && last.role === "user" && Array.isArray(last.content) && !last.content.some((b) => b && b.type === "tool_result")) {
+    msgs[msgs.length - 1] = { ...last, content: [...last.content, ...blocks] };
+  } else msgs.push({ role: "user", content: blocks });
+  return msgs;
 }
 
 // server tool calls (code commands) in a reply that never got their result block
@@ -228,11 +268,12 @@ async function savedFiles(anthropic, api) {
   const out = {};
   for (const id of runFileIds(api).reverse()) {
     const meta = await anthropic.files.retrieveMetadata(id);
-    const key = /(^|\/)model\.json$/i.test(meta.filename) ? "model" : /(^|\/)spec\.json$/i.test(meta.filename) ? "spec" : null;
+    const key = /(^|\/)model\.json$/i.test(meta.filename) ? "model" : /(^|\/)spec\.json$/i.test(meta.filename) ? "spec" : /(^|\/)build_model\.py$/i.test(meta.filename) ? "build" : null;
     if (!key || out[key]) continue;
+    if (key === "build") { out.build = { id }; continue; }
     const text = Buffer.from(await (await anthropic.files.download(id)).arrayBuffer()).toString("utf8");
     out[key] = { id, text };
-    if (out.model && out.spec) break;
+    if (out.model && out.spec && out.build) break;
   }
   return out;
 }
