@@ -34,6 +34,7 @@ import { buildReviewQueries, buildPriorQueries, shapeRecord, budgetOpportunities
 import { checkChanges, compositeRequest, readComposite } from "./salWrites.js";
 import { startPanelWorker } from "./panelWorker.js";
 import { startPeteWorker } from "./peteWorker.js";
+import { startFleetSync } from "./fleetSync.js";
 import { startMailSync } from "./mailSync.js";
 import { parseBundle, uploadSkillVersion, SKILL_LIMIT } from "./panelSkillUpload.js";
 import Anthropic from "@anthropic-ai/sdk";
@@ -1404,5 +1405,6 @@ app.listen(PORT, () => {
   startActualsSchedule();
   startPanelWorker();   // panel drafting runs (PANEL_WORKER=on) - panelWorker.js
   startPeteWorker();    // Pete, rebuilt like Claude Desktop (PETE_WORKER=on; PETE_TARGETS=dev by default) - peteWorker.js
+  startFleetSync();     // Netstar fleet tracking -> fleet_units / fleet_daily (NETSTAR_API_KEY; off without it) - fleetSync.js
   startMailSync();      // purchasing@ mailbox copy, every 5 min - mailSync.js
 });
