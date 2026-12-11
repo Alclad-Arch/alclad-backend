@@ -125,7 +125,8 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   assert.match(first.system, /MODEL EVERYTHING THAT IS DRAWN/, "Jed 11 Dec: internals are modelled too, scope decided on the model");
   assert.match(first.system, /MODEL WHAT IS DRAWN/, "drawn dimensions win over the spec; the spec figure is flagged");
   assert.match(first.system, /ONE PIECE OF SURFACE, ONE ELEMENT/, "no face counted twice");
-  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "look_at_sheet", "open_in_container", "read_product_library"]);
+  assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "look_at_sheet", "open_in_container", "look_at_render", "read_product_library"]);
+  assert.match(first.system, /THE STANDARD/); assert.match(first.system, /CHECK IT BY EYE/);
 
   // the tool answers: the page as a Files API document (zoomed), the library text, the photo
   const results = claude.calls[1].messages[2].content;
@@ -260,6 +261,22 @@ test("⚠ a reply that keeps hanging code commands stops the run after 3 tries",
   const hung = { stop_reason: "tool_use", usage: {}, content: [{ type: "tool_use", id: "o1", name: "read_product_library", input: { section: "all" } }, { type: "server_tool_use", id: "s1", name: "bash_code_execution", input: {} }] };
   const r = await processFacadeRun({ name: "dev", db }, db.T.facade_runs[0], fakeClaude([hung, hung, hung, hung]), { log: quiet });
   assert.match(r.failed, /kept starting code in the same step/);
+});
+
+test("look_at_render hands back the newest saved preview of each name it asks for (Jed 11 Dec: same accuracy and render as Nathan)", async () => {
+  const db = fakeDb(await seed());
+  const turns = [
+    { stop_reason: "pause_turn", content: [{ type: "server_tool_use", id: "s1", name: "bash_code_execution", input: { command: "m.render(...)" } }, saved(["p_old", "p_other"])], usage: {} },
+    { stop_reason: "pause_turn", content: [{ type: "server_tool_use", id: "s2", name: "bash_code_execution", input: { command: "m.render(...)" } }, saved(["p_new"])], usage: {} },
+    { stop_reason: "tool_use", content: [{ type: "tool_use", id: "r1", name: "look_at_render", input: { names: ["office1-east", "preview-3d.png", "north"] } }], usage: {} },
+    { stop_reason: "end_turn", content: [saved(["g1", "g2"]), { type: "text", text: "ok" }], usage: {} },
+  ];
+  const claude = fakeClaude(turns, { out: { p_old: { filename: "preview-office1-east.png", body: "old" }, p_other: { filename: "preview-3d.png", body: "3d" }, p_new: { filename: "preview-office1-east.png", body: "new" }, g1: { filename: "model.json", body: GOOD_MODEL }, g2: { filename: "spec.json", body: GOOD_SPEC } } });
+  await runFacade({ name: "dev", db }, db.T.facade_runs[0], claude, { log: quiet });
+  const last = claude.calls[3].messages; const res = last[last.length - 1].content[0].content;
+  assert.deepEqual(res.filter((b) => b.type === "image").map((b) => b.source.file_id), ["p_new", "p_other"], "the newest office1-east, and the 3d one");
+  assert.match(res.map((b) => b.text || "").join(" "), /north: no saved render of that name yet/);
+  assert.equal(db.T.facade_models.length, 1, "previews are not taken for model.json / spec.json");
 });
 
 test("names, finding a file, regions on rotated sheets, the claim, progress", async () => {

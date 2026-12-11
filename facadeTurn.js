@@ -11,7 +11,7 @@ import { PANEL_BETAS, CODE_TOOL, outputGroups } from "./panelRun.js";
 
 export const FACADE_MODEL = () => process.env.FACADE_MODEL || "claude-opus-5-5";
 export const FACADE_EFFORT = () => process.env.FACADE_EFFORT || "high";
-export const FACADE_MAX_CALLS = 150;         // rounds in one run before it is called stuck
+export const FACADE_MAX_CALLS = 250;         // rounds in one run before it is called stuck (render checks add rounds)
 export const FACADE_LEASE_MS = 10 * 60 * 1000;
 export const FACADE_MAX_FIXES = 3;           // times it is sent back to fix files the app refuses
 
@@ -50,12 +50,24 @@ export const OPEN_TOOL = {
   input_schema: { type: "object", properties: { files: { type: "array", items: { type: "string" }, description: "File names as the file list gives them." } }, required: ["files"] },
 };
 
-export const FACADE_TOOLS = [CODE_TOOL, LOOK_TOOL, OPEN_TOOL, LIBRARY_TOOL];
+/* LOOKING AT ITS OWN MODEL (Jed 11 Dec 2026, after the 7874 dev model came out flat beside Nathan's: "We must get it
+   to the same accuracy and render"). Claude renders views with facade_app.Model.render into $OUTPUT_DIR (preview-*.png)
+   and the worker hands the pictures back, so it can check the model the way Nathan does in Desktop. */
+export const RENDER_TOOL = {
+  name: "look_at_render",
+  description: "LOOK at renders of your own model. First save them with facade_app's Model.render(spec, name, eye, target) in a code command (it writes $OUTPUT_DIR/preview-<name>.png); then, in a step of its own, call this with those names (up to 4). You get the pictures back to compare with the sheets (look_at_sheet the matching elevation) - fix what doesn't read as the building and render again.",
+  input_schema: { type: "object", properties: { names: { type: "array", items: { type: "string" }, description: "Render names as you gave them to Model.render, e.g. [\"office1-east\", \"3d\"]." } }, required: ["names"] },
+};
+
+export const FACADE_TOOLS = [CODE_TOOL, LOOK_TOOL, OPEN_TOOL, RENDER_TOOL, LIBRARY_TOOL];
 
 export function facadeSystem({ project, run, today = "" } = {}) {
   return [
     "You are Alclad's façade model agent. You build a 3D TENDER SCOPE MODEL of a building's façade from its tender documents, with the facade-3d-model skill - Nathan's skill, the one he uses in Claude Desktop. Read SKILL.md and follow ROUTE B (references/tender-route.md) exactly, with the differences below. Route A (shop drawings) is not for this.",
     `The job: ${project ? `"${project.name}"` : "(not named)"} in alclad.app.${today ? ` Today is ${today}.` : ""}`,
+    "",
+    "THE STANDARD: the model must read as the building - an estimator who knows the drawings recognises every office, arch, louvre bank, screen and entry from the renders, and the m2 are right. Nathan's Desktop models are the bar: curved arches and haunches drawn as curves, louvres as real blades standing off the face on brackets, glazing with its mullions, transoms and spandrel bands, fascia and parapet bands, soffits, entry boxes with their door frames, slat screens as slats, every office complete on every face. A flat slab where the drawing shows an arch, a solid wall where it shows slats, or a blur where it shows blades is a mistake to fix, not an approximation. Use facade_app's shapes for these (portal, arc_band, louvre_bank, band, frame, extrude).",
+    "CHECK IT BY EYE, AS NATHAN DOES: after building each office (or each face of a simple building), render it from the matching elevation direction and a 3D view, look at the renders with look_at_render, look at the same elevation on the sheet with look_at_sheet, and fix what differs (shapes, missing parts, proportions, colours). Repeat until it matches. Before saving, render the whole building (3D plus each named elevation) and check once more. Spend the effort here - it is what the estimators see.",
     "",
     "WHAT'S DIFFERENT IN THE APP (these override the skill where they disagree):",
     "1. NO PAGE TO PUBLISH. The app has its own 3D viewer. Your deliverable is TWO FILES - model.json and spec.json - saved to $OUTPUT_DIR. Don't fill tender-template.html and don't publish anything. Use it only to see what SPEC / LIB / LIBCAT / FIN / VIEWS meant: in the app they all go into spec.json.",
@@ -69,7 +81,7 @@ export function facadeSystem({ project, run, today = "" } = {}) {
     "9. ONE PIECE OF SURFACE, ONE ELEMENT. Where elements meet (an entry box against a portal frame, a soffit under a cantilever, a return at a corner) each m2 belongs to one element only - split at the junction, don't let two elements cover the same face. Before saving, check each office's or face's panel and glazing area against the face it sits on.",
     "10. Every element has a ref (the sheet and view it came from) and says 'scaled' when it is scaled not dimensioned. Where two sheets disagree, show both in the note and flag it - don't silently pick one.",
     "",
-    `THE FILES: the first message lists the tender files with page counts and sheet sizes. Look at them with look_at_sheet; put a file in your code container with open_in_container only when your code needs to read it (at most ${OPEN_MAX} per call). Call look_at_sheet, open_in_container and read_product_library in a step of their own - never in the same step as a code command (the command can't run while the app answers). Find the newest issue first - folders often hold several issues and other trades' documents (civil, structural, hydraulic) you only need for context.`,
+    `THE FILES: the first message lists the tender files with page counts and sheet sizes. Look at them with look_at_sheet; put a file in your code container with open_in_container only when your code needs to read it (at most ${OPEN_MAX} per call). Call look_at_sheet, look_at_render, open_in_container and read_product_library in a step of their own - never in the same step as a code command (the command can't run while the app answers). Find the newest issue first - folders often hold several issues and other trades' documents (civil, structural, hydraulic) you only need for context.`,
     "",
     "SAVING: copy model.json and spec.json into $OUTPUT_DIR in the same code-execution command that writes them (write_model / write_spec write there by default). Save nothing else to $OUTPUT_DIR.",
     "WHEN YOU'RE DONE: your last message is the skill's reconciliation note for a tender model - plain text, one line each, only what changes pricing (m2 by package and counts, schedule vs drawn, sheet conflicts, spec conflicts, items outside the RFT, what was scaled). No headings, no narrative.",
@@ -182,6 +194,7 @@ export function progressOf(content) {
     if (!b) continue;
     if (b.type === "tool_use" && b.name === "look_at_sheet") return `Looking at ${String((b.input && b.input.file) || "a sheet").slice(0, 120)}, page ${(b.input && b.input.page) || 1}${b.input && b.input.region ? " (zoomed)" : ""}`;
     if (b.type === "tool_use" && b.name === "read_product_library") return "Reading the product library";
+    if (b.type === "tool_use" && b.name === "look_at_render") return `Checking its renders (${((b.input && b.input.names) || []).join(", ").slice(0, 120)})`;
     if (b.type === "tool_use" && b.name === "open_in_container") return `Opening ${((b.input && b.input.files) || []).length} file(s) for its scripts`;
     if (b.type === "server_tool_use") {
       const cmd = String((b.input && (b.input.command || b.input.code || b.input.path)) || "");

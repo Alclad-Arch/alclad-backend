@@ -175,7 +175,7 @@ export async function runFacade(t, run, anthropic, { log = console, today = null
             const r = openFiles(u.input || {}, { inputs, uploads, room: 14 - adds.length });
             adds.push(...r.ids);
             results.push({ type: "tool_result", tool_use_id: u.id, content: r.text });
-          } else results.push({ type: "tool_result", tool_use_id: u.id, content: await runTool(u, { db, anthropic, inputs, uploads, download }) });
+          } else results.push({ type: "tool_result", tool_use_id: u.id, content: await runTool(u, { db, anthropic, inputs, uploads, download, api }) });
         } catch (e) { results.push({ type: "tool_result", tool_use_id: u.id, content: "Couldn't do that: " + String((e && e.message) || e).slice(0, 300), is_error: true }); }
       }
       // the files it asked to open go into the container with this message (tool results first, as the API wants)
@@ -256,7 +256,7 @@ export function openFiles(input, { inputs, uploads, room = 14 }) {
   return { ids, text: lines.join("\n") || "No files named." };
 }
 
-async function runTool(u, { db, anthropic, inputs, uploads, download }) {
+async function runTool(u, { db, anthropic, inputs, uploads, download, api }) {
   const input = u.input || {};
   if (u.name === "read_product_library") {
     const { data: rows, error } = await db.from("app_state").select("key, data, updated_at").in("key", ["org_settings", "wto_config"]);
@@ -264,6 +264,24 @@ async function runTool(u, { db, anthropic, inputs, uploads, download }) {
     const by = Object.fromEntries((rows || []).map((r) => [r.key, r]));
     const asOf = new Date().toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric", timeZone: "Australia/Melbourne" });
     return libraryText((by.org_settings && by.org_settings.data) || {}, (by.wto_config && by.wto_config.data) || {}, input.section || "all", asOf);
+  }
+  if (u.name === "look_at_render") {
+    // the newest saved preview-<name>.png for each name asked (files Claude saved to $OUTPUT_DIR this run)
+    const want = (Array.isArray(input.names) ? input.names : [input.names]).filter(Boolean).slice(0, 4).map((n) => String(n).replace(/^preview-/, "").replace(/\.png$/i, ""));
+    if (!want.length) return "Give the render names (as passed to Model.render).";
+    const found = {};
+    for (const id of runFileIds(api || []).reverse()) {
+      if (want.every((w) => found[w])) break;
+      const meta = await anthropic.files.retrieveMetadata(id);
+      const m = /(?:^|\/)preview-(.+)\.png$/i.exec(meta.filename || "");
+      if (m && want.includes(m[1]) && !found[m[1]]) found[m[1]] = id;
+    }
+    const out = [];
+    for (const w of want) {
+      if (found[w]) out.push({ type: "image", source: { type: "file", file_id: found[w] } }, { type: "text", text: `render: ${w}` });
+      else out.push({ type: "text", text: `${w}: no saved render of that name yet - run Model.render(spec, "${w}", eye, target) in a code command first.` });
+    }
+    return out;
   }
   if (u.name === "look_at_sheet") {
     const f = findInput(inputs, uploads, input.file);
