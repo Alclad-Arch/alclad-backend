@@ -122,6 +122,7 @@ test("a whole run: files in, looks at a sheet zoomed, reads the library, saves t
   assert.equal(first.output_config.effort, "high");
   assert.match(first.system, /ROUTE B/);
   assert.match(first.system, /Rev 4 is the newest set/, "the person's brief is in the system prompt");
+  assert.match(first.system, /MODEL EVERYTHING THAT IS DRAWN/, "Jed 11 Dec: internals are modelled too, scope decided on the model");
   assert.deepEqual(first.tools.map((t) => t.name), ["code_execution", "look_at_sheet", "open_in_container", "read_product_library"]);
 
   // the tool answers: the page as a Files API document (zoomed), the library text, the photo
